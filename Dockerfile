@@ -52,13 +52,20 @@ RUN if [ -d cpp ]; then \
           cpp/bindings.cpp \
           -o "cpp/_lmcache_transfer$(python3-config --extension-suffix)" \
           $(pkg-config --cflags --libs grpc++ protobuf) -lpthread \
+          -Wl,-rpath,/opt/lmcache-native \
       && ls -l cpp/_lmcache_transfer*.so ; \
     else \
       echo "cpp/ not present in this ref: building without the native extension" ; \
     fi \
- && mkdir -p /out \
- && if ls cpp/_lmcache_transfer*.so >/dev/null 2>&1; then cp cpp/_lmcache_transfer*.so /out/ ; fi \
- && ls -l /out
+ && mkdir -p /out/lib \
+ && if ls cpp/_lmcache_transfer*.so >/dev/null 2>&1; then \
+      cp cpp/_lmcache_transfer*.so /out/ \
+      && ldd cpp/_lmcache_transfer*.so \
+         | awk '/=> \//{print $3}' \
+         | grep -Ev 'libc\.so|libm\.so|libpthread|libdl\.so|librt\.so|ld-linux|libstdc\+\+|libgcc_s' \
+         | xargs -r cp -L -t /out/lib/ ; \
+    fi \
+ && ls -l /out /out/lib
 
 # The wheel's runtime dependencies, minus what a CPU-only cache server does not
 # need: an image that carries CUDA is both larger and impossible to trust as
@@ -120,15 +127,16 @@ ENV PIP_NO_CACHE_DIR=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     LMCACHE_DISABLE_BANNER=1
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends libgrpc++1 libprotobuf32 \
- && rm -rf /var/lib/apt/lists/*
+# The gRPC shared libraries come from the build stage rather than a package:
+# they are the exact ones the extension was linked against, and the base image's
+# package names differ between Debian releases (trixie suffixes them with t64).
 RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX}
 
 COPY --from=build /deps.txt /tmp/deps.txt
 COPY --from=build /wheels /wheels
 # Empty when this ref has no cpp/; the runtime step then skips the copy.
 COPY --from=build /out /out
+COPY --from=build /out/lib /opt/lmcache-native
 RUN pip install --no-cache-dir -r /tmp/deps.txt \
  && pip install --no-cache-dir --no-deps /wheels/*.whl \
  && if ls /out/*.so >/dev/null 2>&1; then \
