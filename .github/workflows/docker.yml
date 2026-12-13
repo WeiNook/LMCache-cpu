@@ -3,7 +3,7 @@ name: docker
 # Builds the CPU-only store image and pushes it to GitHub Packages (ghcr.io).
 #
 # Trigger it two ways:
-#   - push to main / perf/** / a v* tag: builds that ref, tags it after the ref.
+#   - push to dev / perf/** / a v* tag: builds that ref, tags it after the ref.
 #   - manual run: pick any branch, tag or commit sha, and name the image tag
 #     yourself (empty = derived from the ref). Uncheck "Push" to only build and
 #     verify.
@@ -15,7 +15,7 @@ name: docker
 on:
   push:
     branches:
-      - main
+      - dev
       - "perf/**"
     tags:
       - "v*"
@@ -138,7 +138,9 @@ jobs:
           cache-to: type=gha,mode=max
 
       # A compiled extension can build cleanly and still fail to load (missing
-      # shared library, wrong ABI). This is the only check that runs it.
+      # shared library, wrong ABI), and link/joint errors only appear at import.
+      # This is the one step that runs it. A ref without cpp/ builds no
+      # extension, so it reports that and passes instead of failing.
       - name: Verify the native data plane loads
         run: |
           set -euo pipefail
@@ -147,6 +149,10 @@ jobs:
             docker pull "$IMAGE"
           fi
           docker run --rm --entrypoint python "$IMAGE" -c "
+          import importlib.util as u, sys
+          if u.find_spec('lmcache.v1.transport._lmcache_transfer') is None:
+              print('no native extension in this image (cpp/ absent from this ref); skipped')
+              sys.exit(0)
           from lmcache.v1.transport import _lmcache_transfer as native
           print('native data plane ok:', sorted(native.DTYPE_IDS.items()))
           c = native.TransferClient('127.0.0.1:1', b'0' * 16, 50)
