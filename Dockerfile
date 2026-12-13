@@ -60,30 +60,54 @@ RUN if [ -d cpp ]; then \
  && if ls cpp/_lmcache_transfer*.so >/dev/null 2>&1; then cp cpp/_lmcache_transfer*.so /out/ ; fi \
  && ls -l /out
 
-# The wheel's runtime dependencies, minus torch (installed separately so it
-# comes from the CPU index) and minus extras.
+# The wheel's runtime dependencies, minus what a CPU-only cache server does not
+# need: an image that carries CUDA is both larger and impossible to trust as
+# CPU-only, so the split is explicit here rather than left to whatever the
+# metadata happens to pull in.
+#
+# Each skip is justified by how the code imports it:
+#   cufile-python      imported inside gpu_connector/gds_backends (GPUDirect)
+#   nvtx               try/except in common/utils.py, falls back to a no-op
+#   transformers       imported lazily by the CLI bench tokenizer
+#   huggingface-hub    imported lazily by the CLI bench dataset loader
+#   pytest             a test dependency, not a runtime one
+# numba stays: common/token_hasher.py imports njit at module scope.
 RUN python - <<'PY'
 import glob
+import re
 import zipfile
+
+SKIP_EXACT = {
+    "cufile-python",
+    "nvtx",
+    "transformers",
+    "huggingface-hub",
+    "pytest",
+    "pyarrow",
+}
+SKIP_PREFIXES = ("torch", "nvidia-", "nvidia_", "triton", "cupy", "cuda-", "cuda_")
 
 wheel = glob.glob("/wheels/*.whl")[0]
 metadata = next(
     name for name in zipfile.ZipFile(wheel).namelist() if name.endswith("METADATA")
 )
 lines = zipfile.ZipFile(wheel).read(metadata).decode().splitlines()
-keep = []
+keep, dropped = [], []
 for line in lines:
     if not line.startswith("Requires-Dist:"):
         continue
     requirement = line.split(":", 1)[1].strip()
     if "extra ==" in requirement:
         continue
-    if requirement.lower().startswith("torch"):
-        continue
-    keep.append(requirement)
+    name = re.split(r"[<>=!~;\[ ]", requirement, maxsplit=1)[0].strip().lower()
+    if name in SKIP_EXACT or name.startswith(SKIP_PREFIXES):
+        dropped.append(name)
+    else:
+        keep.append(requirement)
 with open("/deps.txt", "w", encoding="utf-8") as handle:
     handle.write("\n".join(keep) + "\n")
 print(f"{len(keep)} runtime dependencies")
+print(f"skipped for a CPU-only image: {sorted(set(dropped))}")
 PY
 
 FROM python:${PYTHON_VERSION}-slim AS runtime
