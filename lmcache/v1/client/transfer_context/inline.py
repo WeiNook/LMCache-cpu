@@ -22,8 +22,8 @@ from lmcache.v1.transport.tensor_wire import (
     encode_tensors,
 )
 
-# Tensor bytes per inline message. Keep pages well below transport message size
-# limits; 64-256 MiB pages measured as fast as one message.
+# Tensor bytes per inline message. gRPC rejects messages over 2 GiB and ZMQ's
+# msgpack over 4 GiB; 64-256 MiB pages measured as fast as one message.
 INLINE_PAGE_BYTES = 128 * 1024 * 1024
 
 
@@ -131,17 +131,44 @@ class EngineDrivenContextInline(EngineDrivenContext):
                         for indices, tensors in groups
                     ]
                 )
-            else:
-                payload = encode_tensors(flat[start:end])
-            future = self.req_client.commit_store(
-                key, instance_id, payload, start, _page_count(pages, i)
-            )
-            try:
-                if not future.result(timeout=self.mq_timeout):
+                # Grouped pages keep their own encoding: the raw plane carries
+                # single-group contexts only.
+                future = self.req_client.commit_store(
+                    key, instance_id, payload, start, _page_count(pages, i)
+                )
+                try:
+                    if not future.result(timeout=self.mq_timeout):
+                        return False
+                except TimeoutError:
                     return False
-            except TimeoutError:
+                continue
+            if not self._send_store_page(
+                key, instance_id, start, _page_count(pages, i), flat[start:end]
+            ):
                 return False
         return True
+
+    def _send_store_page(
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        chunk_start: int,
+        chunk_count: int,
+        page_chunks: list[torch.Tensor],
+    ) -> bool:
+        """Encode one store page and commit it; ``False`` stops the store.
+
+        The only step a different transport has to replace: paging, ordering and
+        the first-failure rule stay here so both transports behave the same.
+        """
+        payload = encode_tensors(page_chunks)
+        future = self.req_client.commit_store(
+            key, instance_id, payload, chunk_start, chunk_count
+        )
+        try:
+            return bool(future.result(timeout=self.mq_timeout))
+        except TimeoutError:
+            return False
 
     def prepare_retrieve(
         self, key: IPCCacheServerKey, instance_id: int, expected_count: int
@@ -165,13 +192,27 @@ class EngineDrivenContextInline(EngineDrivenContext):
             data = self._retrieve_page(key, instance_id, start, _page_count(pages, i))
             if data is None:
                 return None
-            chunks += decode_tensors(
-                data,
-                expected_shape=shape,
-                expected_dtype=dtype,
-                expected_count=end - start,
-            )
+            chunks += self._decode_retrieved_page(data, shape, dtype, end - start)
         return chunks
+
+    def _decode_retrieved_page(
+        self,
+        data: bytes,
+        shape: torch.Size,
+        dtype: torch.dtype,
+        count: int,
+    ) -> list[torch.Tensor]:
+        """Decode one retrieve page; the only step a transport replaces.
+
+        The Python path receives a msgpack tensor envelope; a transport that
+        sends raw tensor bytes decodes them itself.
+        """
+        return decode_tensors(
+            data,
+            expected_shape=shape,
+            expected_dtype=dtype,
+            expected_count=count,
+        )
 
     def _retrieve_page(
         self, key: IPCCacheServerKey, instance_id: int, start: int, count: int
