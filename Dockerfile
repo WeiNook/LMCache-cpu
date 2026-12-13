@@ -12,15 +12,32 @@ ARG PYTHON_VERSION=3.12
 # stages inherit the value, and re-declared inside each stage because a global
 # ARG is only visible to FROM.
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cpu
+# Some mirrors serve a plain file listing rather than a PEP 503 index, which
+# --index-url cannot read but --find-links can. Empty means use TORCH_INDEX.
+ARG TORCH_FIND_LINKS=
+# Hostname of a Debian package mirror. Empty keeps the image's own default,
+# which is what a CI runner outside mainland China wants; a build there should
+# pass a nearby mirror instead of routing apt through a proxy.
+ARG APT_MIRROR=
 
 FROM python:${PYTHON_VERSION}-slim AS build
 
 ARG TORCH_INDEX
+ARG TORCH_FIND_LINKS
+ARG APT_MIRROR
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_ROOT_USER_ACTION=ignore
 
+RUN if [ -n "$APT_MIRROR" ]; then \
+      for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list ; do \
+        if [ -f "$f" ]; then sed -i "s|deb.debian.org|${APT_MIRROR}|g" "$f" ; fi ; \
+      done ; \
+      printf 'Acquire::http::Proxy "DIRECT";\nAcquire::https::Proxy "DIRECT";\n' \
+        > /etc/apt/apt.conf.d/99direct ; \
+      echo "apt mirror: ${APT_MIRROR} (direct)" ; \
+    fi
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential cmake git \
       libgrpc++-dev libprotobuf-dev protobuf-compiler-grpc pkg-config \
@@ -36,7 +53,11 @@ ARG VERSION=0.0.0
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} \
     LMCACHE_SKIP_STORAGE_BACKENDS=1
 
-RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX} \
+RUN if [ -n "$TORCH_FIND_LINKS" ]; then \
+      pip install --no-cache-dir torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
+    else \
+      pip install --no-cache-dir torch --index-url "${TORCH_INDEX}" ; \
+    fi \
  && pip install --no-cache-dir ninja "setuptools>=77,<81" setuptools_scm wheel grpcio-tools pybind11 \
  && pip wheel --no-build-isolation --no-deps -w /wheels .
 
@@ -121,6 +142,7 @@ PY
 FROM python:${PYTHON_VERSION}-slim AS runtime
 
 ARG TORCH_INDEX
+ARG TORCH_FIND_LINKS
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -131,7 +153,11 @@ ENV PIP_NO_CACHE_DIR=1 \
 # The gRPC shared libraries come from the build stage rather than a package:
 # they are the exact ones the extension was linked against, and the base image's
 # package names differ between Debian releases (trixie suffixes them with t64).
-RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX}
+RUN if [ -n "$TORCH_FIND_LINKS" ]; then \
+      pip install --no-cache-dir torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
+    else \
+      pip install --no-cache-dir torch --index-url "${TORCH_INDEX}" ; \
+    fi
 
 COPY --from=build /deps.txt /tmp/deps.txt
 COPY --from=build /wheels /wheels
