@@ -1,7 +1,11 @@
 # syntax=docker/dockerfile:1
-# CPU-only LMCache server. Two stages so the compilers, headers and pip caches
-# never reach the final image: it carries an interpreter, torch, our wheel and
-# nothing else.
+# CPU-only LMCache server.
+#
+# Two stages keep the final image to an interpreter, torch, our wheel and the
+# wheel's runtime dependencies: compilers, CUDA-free headers and every pip
+# cache stay in the build stage. torch is installed from the CPU index in both
+# stages and excluded from the dependency list, so pip never pulls the CUDA
+# build through a transitive wheel.
 
 ARG PYTHON_VERSION=3.12
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cpu
@@ -19,14 +23,42 @@ RUN apt-get update \
 WORKDIR /src
 COPY . .
 
-# Optional L2 connectors (redis, aerospike, ...) pull vendor SDKs and are not
-# part of the store this image runs; skipping them keeps the build hermetic.
+# Build isolation would install the pyproject build pin from PyPI, which is the
+# CUDA torch; install the CPU build here and let the wheel build reuse it.
+# The optional L2 connectors pull vendor SDKs and are not part of this image.
 ARG VERSION=0.0.0
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} \
     LMCACHE_SKIP_STORAGE_BACKENDS=1
 
 RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX} \
- && pip wheel --no-cache-dir --no-deps -w /wheels .
+ && pip install --no-cache-dir ninja "setuptools>=77,<81" setuptools_scm wheel grpcio-tools \
+ && pip wheel --no-build-isolation --no-deps -w /wheels .
+
+# The wheel's runtime dependencies, minus torch (installed separately so it
+# comes from the CPU index) and minus extras.
+RUN python - <<'PY'
+import glob
+import zipfile
+
+wheel = glob.glob("/wheels/*.whl")[0]
+metadata = next(
+    name for name in zipfile.ZipFile(wheel).namelist() if name.endswith("METADATA")
+)
+lines = zipfile.ZipFile(wheel).read(metadata).decode().splitlines()
+keep = []
+for line in lines:
+    if not line.startswith("Requires-Dist:"):
+        continue
+    requirement = line.split(":", 1)[1].strip()
+    if "extra ==" in requirement:
+        continue
+    if requirement.lower().startswith("torch"):
+        continue
+    keep.append(requirement)
+with open("/deps.txt", "w", encoding="utf-8") as handle:
+    handle.write("\n".join(keep) + "\n")
+print(f"{len(keep)} runtime dependencies")
+PY
 
 FROM python:${PYTHON_VERSION}-slim AS runtime
 
@@ -38,18 +70,23 @@ ENV PIP_NO_CACHE_DIR=1 \
 
 RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX}
 
+COPY --from=build /deps.txt /tmp/deps.txt
 COPY --from=build /wheels /wheels
-RUN pip install --no-cache-dir /wheels/*.whl \
- && rm -rf /wheels
+RUN pip install --no-cache-dir -r /tmp/deps.txt \
+ && pip install --no-cache-dir --no-deps /wheels/*.whl \
+ && rm -rf /wheels /tmp/deps.txt
 
-# The store is a cache: run unprivileged, and let /dev/shm be mounted by the
-# operator (docker run --shm-size=...) when the local SHM pool is enabled.
+# A cache server: run unprivileged. Mount /dev/shm and pass --shm-name when the
+# local SHM pool is wanted (the workflow summary shows the command).
 RUN useradd --system --uid 10001 --home /var/lib/lmcache lmcache \
  && mkdir -p /var/lib/lmcache \
  && chown lmcache:lmcache /var/lib/lmcache
 USER lmcache
 
 EXPOSE 5555 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s \
+    CMD python -c "import socket;socket.create_connection(('127.0.0.1',5555),3).close()"
 
 ENTRYPOINT ["lmcache", "server"]
 CMD ["--host", "0.0.0.0", "--port", "5555", "--http-host", "0.0.0.0", \

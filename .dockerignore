@@ -1,0 +1,20 @@
+# Keep the build context to what building the wheel needs; the image never
+# ships tests, docs or the notebook trees.
+.git
+.github
+docs
+build
+dist
+*.egg-info
+**/__pycache__
+**/*.pyc
+.venv
+venv
+perf
+notebooks
+examples
+tests
+operator
+benchmarks
+*.md
+!requirements/*.md
