@@ -8,9 +8,14 @@
 # build through a transitive wheel.
 
 ARG PYTHON_VERSION=3.12
+# The CPU wheel: the default PyPI build bundles CUDA. Declared globally so both
+# stages inherit the value, and re-declared inside each stage because a global
+# ARG is only visible to FROM.
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cpu
 
 FROM python:${PYTHON_VERSION}-slim AS build
+
+ARG TORCH_INDEX
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -32,7 +37,7 @@ ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} \
     LMCACHE_SKIP_STORAGE_BACKENDS=1
 
 RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX} \
- && pip install --no-cache-dir ninja "setuptools>=77,<81" setuptools_scm wheel grpcio-tools \
+ && pip install --no-cache-dir ninja "setuptools>=77,<81" setuptools_scm wheel grpcio-tools pybind11 \
  && pip wheel --no-build-isolation --no-deps -w /wheels .
 
 # The native raw data-plane extension: one copy per tensor instead of two, and
@@ -43,14 +48,17 @@ RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX} \
 # and the client falls back to its Python path, so the same Dockerfile serves
 # both.
 RUN if [ -d cpp ]; then \
-      cd cpp \
-      && g++ -O3 -std=c++17 -shared -fPIC $(python -m pybind11 --includes) bindings.cpp \
-           -o "_lmcache_transfer$(python3-config --extension-suffix)" \
-           $(pkg-config --cflags --libs grpc++ protobuf) -lpthread \
-      && ls -l _lmcache_transfer*.so ; \
+      g++ -O3 -std=c++17 -shared -fPIC -Icpp $(python -m pybind11 --includes) \
+          cpp/bindings.cpp \
+          -o "cpp/_lmcache_transfer$(python3-config --extension-suffix)" \
+          $(pkg-config --cflags --libs grpc++ protobuf) -lpthread \
+      && ls -l cpp/_lmcache_transfer*.so ; \
     else \
       echo "cpp/ not present in this ref: building without the native extension" ; \
-    fi
+    fi \
+ && mkdir -p /out \
+ && if ls cpp/_lmcache_transfer*.so >/dev/null 2>&1; then cp cpp/_lmcache_transfer*.so /out/ ; fi \
+ && ls -l /out
 
 # The wheel's runtime dependencies, minus torch (installed separately so it
 # comes from the CPU index) and minus extras.
@@ -80,6 +88,8 @@ PY
 
 FROM python:${PYTHON_VERSION}-slim AS runtime
 
+ARG TORCH_INDEX
+
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_ROOT_USER_ACTION=ignore \
@@ -93,13 +103,15 @@ RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX}
 
 COPY --from=build /deps.txt /tmp/deps.txt
 COPY --from=build /wheels /wheels
+# Empty when this ref has no cpp/; the runtime step then skips the copy.
+COPY --from=build /out /out
 RUN pip install --no-cache-dir -r /tmp/deps.txt \
  && pip install --no-cache-dir --no-deps /wheels/*.whl \
- && if ls /src/cpp/_lmcache_transfer*.so >/dev/null 2>&1; then \
-      cp /src/cpp/_lmcache_transfer*.so \
+ && if ls /out/*.so >/dev/null 2>&1; then \
+      cp /out/*.so \
          "$(python -c 'import lmcache.v1.transport as m, os; print(os.path.dirname(m.__file__))')" ; \
     fi \
- && rm -rf /wheels /tmp/deps.txt
+ && rm -rf /wheels /tmp/deps.txt /out
 
 # A cache server: run unprivileged. Mount /dev/shm and pass --shm-name when the
 # local SHM pool is wanted (the workflow summary shows the command).
