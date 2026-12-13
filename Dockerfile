@@ -60,12 +60,13 @@ RUN if [ -d cpp ]; then \
  && mkdir -p /out/lib \
  && if ls cpp/_lmcache_transfer*.so >/dev/null 2>&1; then \
       cp cpp/_lmcache_transfer*.so /out/ \
-      && ldd cpp/_lmcache_transfer*.so \
-         | awk '/=> \//{print $3}' \
-         | grep -Ev 'libc\.so|libm\.so|libpthread|libdl\.so|librt\.so|ld-linux|libstdc\+\+|libgcc_s' \
-         | xargs -r cp -L -t /out/lib/ ; \
+      && for family in libgrpc++ libgrpc libprotobuf libabsl libgpr libupb \
+                      libre2 libcares libaddress_sorting libssl libcrypto libzstd libz ; do \
+           cp -L /usr/lib/x86_64-linux-gnu/${family}*.so* /out/lib/ 2>/dev/null || true ; \
+         done \
+      && echo "collected $(ls /out/lib | wc -l) libraries" ; \
     fi \
- && ls -l /out /out/lib
+ && ls -l /out
 
 # The wheel's runtime dependencies, minus what a CPU-only cache server does not
 # need: an image that carries CUDA is both larger and impossible to trust as
