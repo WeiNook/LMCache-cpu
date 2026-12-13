@@ -1,7 +1,16 @@
 name: docker
 
 # Builds the CPU-only store image and pushes it to GitHub Packages (ghcr.io).
-# Tags: the branch name, the short commit sha, and a semver tag for v* releases.
+#
+# Trigger it two ways:
+#   - push to main / perf/** / a v* tag: builds that ref, tags it after the ref.
+#   - manual run: pick any branch, tag or commit sha, and name the image tag
+#     yourself (empty = derived from the ref). Uncheck "Push" to only build and
+#     verify.
+#
+# Note: GitHub only shows the "Run workflow" button when this file exists on the
+# default branch. If the button is missing, merge this workflow to main first,
+# or trigger it with: gh workflow run docker -f ref=<branch> -f image_tag=<tag>
 
 on:
   push:
@@ -11,13 +20,26 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build (branch, tag or commit sha). Empty = the ref this run was started from."
+        required: false
+        default: ""
+      image_tag:
+        description: "Image tag to publish. Empty = derived from the ref. Slashes become dashes."
+        required: false
+        default: ""
+      push_image:
+        description: "Push to ghcr.io. Turn off to only build and verify."
+        type: boolean
+        default: true
 
 permissions:
   contents: read
   packages: write
 
 concurrency:
-  group: docker-${{ github.ref }}
+  group: docker-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -27,13 +49,60 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
         with:
+          # Empty input falls back to the ref that triggered the run.
+          ref: ${{ inputs.ref || github.ref }}
           # setuptools_scm derives the version from tags.
           fetch-depth: 0
+
+      - name: Resolve ref, tag and publish flags
+        id: tag
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_TAG: ${{ inputs.image_tag }}
+          EVENT: ${{ github.event_name }}
+          INPUT_PUSH: ${{ inputs.push_image }}
+          TRIGGER_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          RESOLVED_REF="${INPUT_REF:-$TRIGGER_REF}"
+          RAW_TAG="${INPUT_TAG:-$RESOLVED_REF}"
+          # A docker tag allows [A-Za-z0-9_.-] only, max 128 chars, so a branch
+          # name such as feature/foo cannot be used verbatim.
+          CLEAN_TAG=$(printf '%s' "$RAW_TAG" \
+            | tr '/' '-' \
+            | tr -c 'A-Za-z0-9_.-' '-' \
+            | sed -e 's/^[-.]*//' -e 's/[-.]*$//' \
+            | cut -c1-100)
+          if [ -z "$CLEAN_TAG" ]; then
+            CLEAN_TAG="unlabelled-$(date +%Y%m%d%H%M%S)"
+          fi
+
+          # A push event always publishes; a manual run follows its checkbox.
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            PUSH="$INPUT_PUSH"
+          else
+            PUSH="true"
+          fi
+          if [ "$PUSH" = "true" ]; then
+            LOAD="false"
+          else
+            LOAD="true"
+          fi
+
+          {
+            echo "ref=$RESOLVED_REF"
+            echo "value=$CLEAN_TAG"
+            echo "push=$PUSH"
+            echo "load=$LOAD"
+          } >> "$GITHUB_OUTPUT"
+          echo "ref=$RESOLVED_REF tag=$CLEAN_TAG push=$PUSH load=$LOAD"
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
+        if: ${{ steps.tag.outputs.push == 'true' }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -45,22 +114,26 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          # Two tags: the one you asked for, and the same with the short sha, so
+          # a specific build stays addressable after the moving tag moves on.
           tags: |
-            type=ref,event=branch
-            type=sha,format=short
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ steps.tag.outputs.value }}
+            type=sha,format=short,prefix=${{ steps.tag.outputs.value }}-
 
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          push: true
+          push: ${{ steps.tag.outputs.push }}
+          # load keeps the image local so the verification step can run it.
+          load: ${{ steps.tag.outputs.load }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ github.ref_name }}
+            # Must be a PEP 440 version: a branch name with a slash would make
+            # the wheel metadata invalid. The image tag is where you see the ref.
+            VERSION=0.0.0
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -68,7 +141,11 @@ jobs:
       # shared library, wrong ABI). This is the only check that runs it.
       - name: Verify the native data plane loads
         run: |
+          set -euo pipefail
           IMAGE="${{ fromJSON(steps.meta.outputs.json).tags[0] }}"
+          if [ "${{ steps.tag.outputs.push }}" = "true" ]; then
+            docker pull "$IMAGE"
+          fi
           docker run --rm --entrypoint python "$IMAGE" -c "
           from lmcache.v1.transport import _lmcache_transfer as native
           print('native data plane ok:', sorted(native.DTYPE_IDS.items()))
@@ -78,8 +155,15 @@ jobs:
 
       - name: Summary
         run: |
+          set -euo pipefail
           {
             echo "### Store image"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| ref | \`${{ steps.tag.outputs.ref }}\` |"
+            echo "| tag | \`${{ steps.tag.outputs.value }}\` |"
+            echo "| pushed | ${{ steps.tag.outputs.push }} |"
             echo ""
             echo '```'
             echo "${{ steps.meta.outputs.tags }}"
