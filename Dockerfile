@@ -138,6 +138,16 @@ COPY --from=build /wheels /wheels
 # Empty when this ref has no cpp/; the runtime step then skips the copy.
 COPY --from=build /out /out
 COPY --from=build /out/lib /opt/lmcache-native
+# Registering the directory with the loader is what makes the *indirect*
+# dependencies resolve. The extension's own RUNPATH only covers its direct
+# dependencies, and the copied libgrpc++ carries no runpath of its own, so its
+# abseil requirements would otherwise be searched only in the system paths.
+RUN echo "/opt/lmcache-native" > /etc/ld.so.conf.d/lmcache-native.conf \
+ && ldconfig \
+ && if ls /opt/lmcache-native/*.so* >/dev/null 2>&1; then \
+      ldconfig -p | grep -q "libgrpc" \
+      && echo "loader resolves the native libraries from /opt/lmcache-native" ; \
+    fi
 RUN pip install --no-cache-dir -r /tmp/deps.txt \
  && pip install --no-cache-dir --no-deps /wheels/*.whl \
  && if ls /out/*.so >/dev/null 2>&1; then \
