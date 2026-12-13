@@ -13,6 +13,7 @@ deployment without the compiled module behaves exactly as before.
 
 # Standard
 from typing import Any, cast
+import math
 
 # Third Party
 import msgspec
@@ -142,6 +143,35 @@ class EngineDrivenContextCppInline(EngineDrivenContextInline):
             logger.warning("Native retrieve page failed", exc_info=True)
             return None
         return cast("bytes | None", payload)
+
+    def _decode_retrieved_page(
+        self,
+        data: bytes,
+        shape: torch.Size,
+        dtype: torch.dtype,
+        count: int,
+    ) -> list[torch.Tensor]:
+        """Turn a raw payload into zero-copy tensors.
+
+        The native plane sends the tensors back to back without a msgpack
+        envelope, so each chunk is a view onto the received buffer rather than a
+        decoded copy.
+        """
+        if self._native_disabled:
+            return super()._decode_retrieved_page(data, shape, dtype, count)
+        per_chunk = math.prod(shape) * dtype.itemsize
+        if per_chunk == 0 or len(data) != per_chunk * count:
+            raise ValueError(
+                f"raw retrieve returned {len(data)} B for {count} chunks of "
+                f"{per_chunk} B"
+            )
+        buffer = memoryview(data)
+        chunks: list[torch.Tensor] = []
+        for index in range(count):
+            view = buffer[index * per_chunk : (index + 1) * per_chunk]
+            tensor = torch.frombuffer(view, dtype=dtype)
+            chunks.append(tensor.reshape(shape))
+        return chunks
 
     # -- helpers -------------------------------------------------------
 

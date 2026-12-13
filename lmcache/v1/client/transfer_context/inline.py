@@ -192,13 +192,27 @@ class EngineDrivenContextInline(EngineDrivenContext):
             data = self._retrieve_page(key, instance_id, start, _page_count(pages, i))
             if data is None:
                 return None
-            chunks += decode_tensors(
-                data,
-                expected_shape=shape,
-                expected_dtype=dtype,
-                expected_count=end - start,
-            )
+            chunks += self._decode_retrieved_page(data, shape, dtype, end - start)
         return chunks
+
+    def _decode_retrieved_page(
+        self,
+        data: bytes,
+        shape: torch.Size,
+        dtype: torch.dtype,
+        count: int,
+    ) -> list[torch.Tensor]:
+        """Decode one retrieve page; the only step a transport replaces.
+
+        The Python path receives a msgpack tensor envelope; a transport that
+        sends raw tensor bytes decodes them itself.
+        """
+        return decode_tensors(
+            data,
+            expected_shape=shape,
+            expected_dtype=dtype,
+            expected_count=count,
+        )
 
     def _retrieve_page(
         self, key: IPCCacheServerKey, instance_id: int, start: int, count: int
