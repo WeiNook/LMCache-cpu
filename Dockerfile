@@ -57,11 +57,14 @@ ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} \
 # build time (those .py files are not committed), and a protoc newer than the
 # protobuf the wheel declares makes the generated modules refuse to import at
 # runtime ("gencode 7.35.1, runtime 6.33.6").
+# --no-deps: torch declares sympy and networkx for its compiler stack, which a
+# cache server never uses. Install the parts torch actually imports at runtime.
 RUN if [ -n "$TORCH_FIND_LINKS" ]; then \
-      pip install --no-cache-dir torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
+      pip install --no-cache-dir --no-deps torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
     else \
-      pip install --no-cache-dir torch --index-url "${TORCH_INDEX}" ; \
+      pip install --no-cache-dir --no-deps torch --index-url "${TORCH_INDEX}" ; \
     fi \
+ && pip install --no-cache-dir filelock typing-extensions fsspec jinja2 \
  && pip install --no-cache-dir ninja "setuptools>=77,<81" setuptools_scm wheel \
       "grpcio-tools==1.76.0" pybind11 \
  && pip wheel --no-build-isolation --no-deps -w /wheels .
@@ -114,11 +117,14 @@ ENV PIP_NO_CACHE_DIR=1 \
 # The gRPC shared libraries come from the build stage rather than a package:
 # they are the exact ones the extension was linked against, and the base image's
 # package names differ between Debian releases (trixie suffixes them with t64).
+# --no-deps: torch declares sympy and networkx for its compiler stack, which a
+# cache server never uses. Install the parts torch actually imports at runtime.
 RUN if [ -n "$TORCH_FIND_LINKS" ]; then \
-      pip install --no-cache-dir torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
+      pip install --no-cache-dir --no-deps torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
     else \
-      pip install --no-cache-dir torch --index-url "${TORCH_INDEX}" ; \
-    fi
+      pip install --no-cache-dir --no-deps torch --index-url "${TORCH_INDEX}" ; \
+    fi \
+ && pip install --no-cache-dir filelock typing-extensions fsspec jinja2
 
 COPY --from=build /deps.txt /tmp/deps.txt
 COPY --from=build /wheels /wheels

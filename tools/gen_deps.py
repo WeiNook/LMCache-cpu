@@ -20,6 +20,7 @@ Usage:
 
 # Standard
 import glob
+import os
 import re
 import sys
 import zipfile
@@ -31,11 +32,49 @@ SKIP_EXACT = {
     "huggingface-hub",
     "pytest",
     "pyarrow",
+    # torch declares these for its compiler stack; this server never compiles a
+    # graph, and `import torch` plus the full CLI still work without them.
+    "sympy",
+    "networkx",
+    "mpmath",
+    # Optional L2 backends (S3 / GCS / Bigtable / Redis) and the tokenizer
+    # downloader's extras. Dropped by default so the image carries only what a
+    # CPU L1 server needs; set LMCACHE_KEEP_L2=1 to keep them.
+    "awscrt",
+    "redis",
+    "safetensors",
+    "google-api-core",
+    "google-auth",
+    "google-cloud-bigtable",
+    "google-cloud-core",
+    "google-cloud-monitoring",
+    "google-crc32c",
+    "googleapis-common-protos",
+    "grpc-google-iam-v1",
+    "proto-plus",
 }
 
 # Anything CUDA-shaped is refused by name, so a transitive requirement cannot
 # quietly bring the toolkit back into an image that is supposed to be CPU-only.
 SKIP_PREFIXES = ("torch", "nvidia-", "nvidia_", "triton", "cupy", "cuda-", "cuda_")
+
+# Keeping the L2 SDKs makes the image ~55 MB larger and is only useful when the
+# server is configured with an object-store or Redis tier.
+KEEP_L2 = os.environ.get("LMCACHE_KEEP_L2", "").strip() in {"1", "true", "yes"}
+L2_PACKAGES = {
+    "awscrt",
+    "redis",
+    "safetensors",
+    "google-api-core",
+    "google-auth",
+    "google-cloud-bigtable",
+    "google-cloud-core",
+    "google-cloud-monitoring",
+    "google-crc32c",
+    "googleapis-common-protos",
+    "grpc-google-iam-v1",
+    "proto-plus",
+}
 
 
 def requirement_name(requirement: str) -> str:
@@ -70,7 +109,9 @@ def main(wheel_dir: str, out_path: str) -> int:
         if "extra ==" in requirement:
             continue
         name = requirement_name(requirement)
-        if name in SKIP_EXACT or name.startswith(SKIP_PREFIXES):
+        if KEEP_L2 and name in L2_PACKAGES:
+            keep.append(requirement)
+        elif name in SKIP_EXACT or name.startswith(SKIP_PREFIXES):
             dropped.add(name)
         else:
             keep.append(requirement)
