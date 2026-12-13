@@ -17,4 +17,6 @@ tests
 operator
 benchmarks
 *.md
+!README.md
+!LICENSE
 !requirements/*.md
