@@ -62,7 +62,7 @@ RUN if [ -d cpp ]; then \
       cp cpp/_lmcache_transfer*.so /out/ \
       && for family in libgrpc++ libgrpc libprotobuf libabsl libgpr libupb \
                       libre2 libcares libaddress_sorting libssl libcrypto libzstd libz ; do \
-           cp -L /usr/lib/x86_64-linux-gnu/${family}*.so* /out/lib/ 2>/dev/null || true ; \
+           cp -a /usr/lib/x86_64-linux-gnu/${family}*.so* /out/lib/ 2>/dev/null || true ; \
          done \
       && echo "collected $(ls /out/lib | wc -l) libraries" ; \
     fi \
