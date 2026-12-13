@@ -14,6 +14,10 @@ import grpc
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.security.api_key import APIKeyVerifier
+from lmcache.v1.multiprocess.peer_locality import (
+    is_local_peer,
+    peer_locality_scope,
+)
 from lmcache.v1.multiprocess.request_handler import HandlerType
 from lmcache.v1.multiprocess.transport.grpc_impl.auth import (
     GrpcAioAuthenticationInterceptor,
@@ -151,12 +155,17 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
             )
             raise RuntimeError("gRPC context abort unexpectedly returned")
         loop = asyncio.get_running_loop()
+        locality = is_local_peer(context.peer())
         try:
             payloads = registered.request_decoder(request)
+
+            def invoke() -> Any:
+                """Run the handler with this call's peer locality in scope."""
+                with peer_locality_scope(locality):
+                    return handler(*payloads)
+
             if registered.handler_type is HandlerType.SERIALIZED:
-                result = await loop.run_in_executor(
-                    self._serialized_pool, handler, *payloads
-                )
+                result = await loop.run_in_executor(self._serialized_pool, invoke)
             elif registered.handler_type is not HandlerType.BLOCKING:
                 raise NotImplementedError(
                     f"{registered.handler_type.name} handlers are not supported"
@@ -164,15 +173,12 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
             elif registered.requires_client_affinity:
                 # Only the loop thread submits, so this needs no submit lock.
                 future = self._affinity_pool.submit(
-                    handler,
-                    *payloads,
+                    invoke,
                     affinity_key=client_affinity_key(context),
                 )
                 result = await asyncio.wrap_future(future)
             else:
-                result = await loop.run_in_executor(
-                    self._normal_pool, handler, *payloads
-                )
+                result = await loop.run_in_executor(self._normal_pool, invoke)
         except InvalidRequestError as exc:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise RuntimeError("gRPC context abort unexpectedly returned") from exc

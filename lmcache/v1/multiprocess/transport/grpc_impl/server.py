@@ -12,6 +12,10 @@ import grpc
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.security.api_key import APIKeyVerifier
 from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
+from lmcache.v1.multiprocess.peer_locality import (
+    is_local_peer,
+    peer_locality_scope,
+)
 from lmcache.v1.multiprocess.request_handler import HandlerType
 from lmcache.v1.multiprocess.transport.grpc_impl.auth import (
     GrpcAuthenticationInterceptor,
@@ -109,24 +113,30 @@ class _GeneratedServicer:
                 )
                 raise RuntimeError("gRPC context abort unexpectedly returned")
             payloads = registered.request_decoder(request)
+            locality = is_local_peer(context.peer())
             if registered.handler_type is HandlerType.SERIALIZED:
-                with self._serialized_handler_lock:
+                with self._serialized_handler_lock, peer_locality_scope(locality):
                     result = registered.handler(*payloads)
             elif registered.handler_type is HandlerType.BLOCKING and (
                 registered.requires_client_affinity
             ):
                 affinity_key = client_affinity_key(context)
+
+                def invoke() -> Any:
+                    """Run the handler with this call's peer locality in scope."""
+                    with peer_locality_scope(locality):
+                        return registered.handler(*payloads)
+
                 with self._affinity_submit_lock:
                     future = self._affinity_pool.submit(
-                        registered.handler,
-                        *payloads,
+                        invoke,
                         affinity_key=affinity_key,
                     )
                 result = future.result()
             elif registered.handler_type is HandlerType.BLOCKING:
                 # gRPC already runs this call on a worker. Bound handler
                 # concurrency without a second executor submission and wait.
-                with self._normal_slots:
+                with self._normal_slots, peer_locality_scope(locality):
                     result = registered.handler(*payloads)
             else:
                 raise NotImplementedError(

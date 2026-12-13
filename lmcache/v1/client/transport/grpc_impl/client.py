@@ -85,6 +85,11 @@ def _tcp_host_port(target: str) -> tuple[str, int] | None:
     return host.strip("[]"), int(port)
 
 
+def _identity(value: Any) -> Any:
+    """Identity codec: a raw frame body is already the payload."""
+    return value
+
+
 @dataclass(frozen=True)
 class _ClientRpc:
     stub_method: Any
@@ -96,6 +101,10 @@ ClientRpcCallable = Callable[..., MessagingFuture[Any] | MessagingStream[Any]]
 
 class GrpcMultiprocessClient(RequestClient):
     """Expose generated unary and server-streaming RPCs as client methods."""
+
+    # Raw data plane method names (identity codec; see raw_frame.py).
+    _RAW_COMMIT = "/lmcache.mp.RawTransfer/CommitStoreBatch"
+    _RAW_RETRIEVE = "/lmcache.mp.RawTransfer/RetrieveBatch"
 
     def __init__(self, server_url: str, api_key: str | None = None) -> None:
         target = parse_grpc_target(server_url)
@@ -140,6 +149,7 @@ class GrpcMultiprocessClient(RequestClient):
                 codec=codec_registry.by_full_name[method.full_name],
             )
         self._metadata = ((CLIENT_ID_METADATA_KEY, uuid.uuid4().bytes),)
+        self._raw_unavailable = False
 
     def __getattr__(self, name: str) -> ClientRpcCallable:
         """Resolve a generated RPC as a method-oriented client call."""
@@ -173,6 +183,48 @@ class GrpcMultiprocessClient(RequestClient):
     ) -> MessagingFuture[Any]:
         """Call the compatibility alias for ``CbRetrievePreComputed``."""
         return self.cb_retrieve_pre_computed(*args, **kwargs)
+
+    # -- raw data plane -------------------------------------------------
+    # The bodies are the frames from lmcache.v1.transport.raw_frame, carried by
+    # an identity codec so no protobuf sits on the data path. A server that
+    # predates them answers UNIMPLEMENTED; the caller then falls back to the
+    # protobuf methods for the rest of the process's life.
+
+    def commit_store_batch_raw(self, frame: Any, timeout: float) -> None:
+        """Send one raw store batch; raise ``NotImplementedError`` when absent."""
+        call = self._raw_method(self._RAW_COMMIT, timeout)
+        try:
+            call(frame)
+        except grpc.RpcError as exc:
+            self._translate_raw_error(exc)
+
+    def retrieve_batch_raw(self, frame: Any, timeout: float) -> Any:
+        """Send one raw retrieve batch and return the response frame."""
+        call = self._raw_method(self._RAW_RETRIEVE, timeout)
+        try:
+            return call(frame)
+        except grpc.RpcError as exc:
+            self._translate_raw_error(exc)
+            raise
+
+    def _raw_method(self, full_name: str, timeout: float) -> Any:
+        if self._raw_unavailable:
+            raise NotImplementedError("the server has no raw data plane")
+        return self._channel.unary_unary(
+            full_name,
+            request_serializer=_identity,
+            response_deserializer=_identity,
+        )
+
+    def _translate_raw_error(self, exc: grpc.RpcError) -> None:
+        if exc.code() is grpc.StatusCode.UNIMPLEMENTED:
+            self._raw_unavailable = True
+            logger.info(
+                "The server does not implement the raw data plane; "
+                "falling back to the protobuf transfer path"
+            )
+            raise NotImplementedError("the server has no raw data plane") from exc
+        raise request_error(exc) from exc
 
     def close(self) -> None:
         """Close the underlying gRPC channel."""

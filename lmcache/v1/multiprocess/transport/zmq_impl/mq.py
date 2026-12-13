@@ -16,6 +16,7 @@ import zmq
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.security.api_key import APIKeyVerifier
 from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
+from lmcache.v1.multiprocess.peer_locality import invoke_with_peer_locality
 from lmcache.v1.multiprocess.request_handler import HandlerType
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.platform import create_event_notifier
@@ -111,7 +112,10 @@ class SyncRequestHandler(RequestHandlerBase[ResponseType]):
         self.handler = handler
 
     def __call__(self, payloads: list[bytes]) -> ResponseType:
-        return self.handler(*unwrap_request_payloads(payloads, self.payload_clss))
+        # Runs on the transport thread; locality is unknown for ZMQ.
+        return invoke_with_peer_locality(
+            None, self.handler, tuple(unwrap_request_payloads(payloads, self.payload_clss))
+        )
 
     def get_response_class(self) -> ResponseType:
         return self.response_cls
@@ -149,11 +153,19 @@ class BlockingRequestHandler(RequestHandlerBase[ResponseType]):
             "Call add_normal_thread_pool or add_affinity_thread_pool first."
         )
         decoded_payloads = unwrap_request_payloads(payloads, self.payload_clss)
+        # The ZMQ request transport cannot report a peer address, so locality
+        # stays unknown (None); the server then follows LMCACHE_SHM_PEERS.
         if isinstance(self.executor, AffinityThreadPool):
             return self.executor.submit(
-                self.handler, *decoded_payloads, affinity_key=affinity_key
+                invoke_with_peer_locality,
+                None,
+                self.handler,
+                decoded_payloads,
+                affinity_key=affinity_key,
             )
-        return self.executor.submit(self.handler, *decoded_payloads)
+        return self.executor.submit(
+            invoke_with_peer_locality, None, self.handler, decoded_payloads
+        )
 
     def get_response_class(self) -> ResponseType:
         return self.response_cls

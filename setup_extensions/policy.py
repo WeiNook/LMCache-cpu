@@ -11,6 +11,7 @@ from types import ModuleType
 from typing import Callable, Iterator, Optional, TypeVar, Union
 import importlib
 import inspect
+import os
 import pkgutil
 import sys
 
@@ -260,7 +261,14 @@ class BuildPolicy:
 
         Each storage backend can be enabled via its ``BUILD_WITH_*``
         env var or auto-detected through its SDK presence.
+
+        ``LMCACHE_SKIP_STORAGE_BACKENDS=1`` builds none of them, for hosts
+        whose toolchain cannot compile the optional L2 connectors (e.g. GCC 7,
+        which lacks ``<filesystem>``). The core extensions are unaffected.
         """
+        if os.environ.get("LMCACHE_SKIP_STORAGE_BACKENDS") == "1":
+            print("Skipping optional storage backend extensions (env)")
+            return []
         storage_backends = _discover_storage_backends()
         ext_modules = []
         for s in storage_backends:

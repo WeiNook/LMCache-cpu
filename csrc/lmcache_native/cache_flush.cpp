@@ -47,7 +47,16 @@ const FlushCaps& flush_caps() {
 __attribute__((target("clflushopt"))) void flush_lines_clflushopt(
     uintptr_t begin, uintptr_t end, size_t line_size) {
   for (uintptr_t line = begin; line < end; line += line_size) {
+#if defined(__clang__) || (defined(__GNUC__) && (__GNUC__ >= 9))
     _mm_clflushopt(reinterpret_cast<void*>(line));
+#else
+    // GCC < 9 does not expose _mm_clflushopt even under a target attribute;
+    // emit the instruction directly (binutils >= 2.30 understands it).
+    __asm__ __volatile__("clflushopt %0"
+                         :
+                         : "m"(*(volatile char*)line)
+                         : "memory");
+#endif
   }
   _mm_sfence();
 }

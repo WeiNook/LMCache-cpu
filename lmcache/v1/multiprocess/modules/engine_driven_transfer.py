@@ -6,7 +6,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 import threading
+import os
 import time
+
+# Third Party
+import msgspec
 
 # Third Party
 import torch
@@ -21,6 +25,7 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.multiprocess.peer_locality import current_peer_locality
 from lmcache.v1.common.periodic_thread import (
     ThreadLevel,
     ThreadRunSummary,
@@ -41,6 +46,7 @@ from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
 # Local
 from .server_transfer import (
+    InlineTransferStrategy,
     TransferKey,
     TransferStrategy,
     create_transfer_strategy,
@@ -114,6 +120,12 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         self._pending_shm_writes: dict[TransferKey, dict[ObjectKey, int]] = {}
         self._pending_shm_reads: dict[TransferKey, list[ObjectKey]] = {}
         self._pending_shm_lock = threading.Lock()
+        # Chunk coverage of the store pages that already completed, per
+        # (instance, key). A pipelined worker may deliver the key's last page
+        # before earlier pages, so completion is decided by coverage rather
+        # than by arrival order.
+        self._store_coverage: dict[tuple[int, IPCCacheServerKey], bytearray] = {}
+        self._store_coverage_lock = threading.Lock()
         self._shm_pool_info: ShmPoolInfo = self._ctx.shm_pool_info
         # Values retain the START event and monotonic preparation time.
         # Includes request_id because IPCCacheServerKey equality excludes it.
@@ -136,6 +148,53 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     def context(self) -> MPCacheServerContext:
         """Return the shared engine context. Exposed for testing only."""
         return self._ctx
+
+    def _advertised_shm_pool(self) -> tuple[str, int]:
+        """Return the SHM pool to advertise to the peer that is registering.
+
+        The pool is a POSIX segment on *this* host, so a client elsewhere either
+        fails to map it (and silently degrades to inline) or maps an unrelated
+        segment of the same name on its own host. Both are avoided by
+        advertising the pool only to peers this host can prove are local.
+
+        ``LMCACHE_SHM_PEERS`` selects the policy:
+
+        - ``auto`` (default): gate on the transport-reported peer locality;
+          peers whose locality is unknown (the ZMQ transport reports none) keep
+          the historical behaviour and still receive the pool.
+        - ``local``: gate on peer locality and deny unknown peers, so only
+          transports that report locality can use SHM.
+        - ``all``: advertise unconditionally (legacy behaviour).
+
+        Returns:
+            ``(shm_name, pool_size)``, both empty/zero when SHM must not be
+            advertised.
+        """
+        shm_name = self._shm_pool_info["shm_name"]
+        pool_size = self._shm_pool_info["pool_size"]
+        if not shm_name or pool_size <= 0:
+            return "", 0
+        mode = os.environ.get("LMCACHE_SHM_PEERS", "auto").strip().lower()
+        if mode == "all":
+            return shm_name, pool_size
+        locality = current_peer_locality()
+        if locality is None:
+            if mode == "local":
+                logger.info(
+                    "Not advertising SHM pool %r: peer locality is unknown and "
+                    "LMCACHE_SHM_PEERS=local",
+                    shm_name,
+                )
+                return "", 0
+            return shm_name, pool_size
+        if not locality:
+            logger.info(
+                "Not advertising SHM pool %r to a non-local peer; this worker "
+                "will transfer inline instead",
+                shm_name,
+            )
+            return "", 0
+        return shm_name, pool_size
 
     def report_status(self) -> dict:
         """Return non-GPU transfer module status information.
@@ -174,6 +233,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             self._unread_retrieve_pages.clear()
         for event, _ in pending:
             self._publish_transfer_end(event, False)
+        with self._store_coverage_lock:
+            self._store_coverage.clear()
 
     def touch_instance(self, instance_id: int) -> bool:
         """Refresh the worker's last-seen time and mark it ping-proven.
@@ -360,8 +421,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ValueError: If the payload has an invalid dtype, chunk geometry,
                 or metadata that conflicts with an existing registration.
         """
-        shm_name = self._shm_pool_info["shm_name"]
-        pool_size = self._shm_pool_info["pool_size"]
+        shm_name, pool_size = self._advertised_shm_pool()
         self._ctx.validate_chunk_size(payload.chunk_size)
         if payload.block_size <= 0:
             raise ValueError(f"block_size must be positive, got {payload.block_size}")
@@ -541,6 +601,19 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
 
     @request_handler(operation="unregister_kv_cache_engine_driven_context")
+    def _drop_store_coverage(self, instance_id: int) -> None:
+        """Forget partial store coverage of an unregistered worker."""
+        with self._store_coverage_lock:
+            stale = [k for k in self._store_coverage if k[0] == instance_id]
+            for stale_key in stale:
+                self._store_coverage.pop(stale_key, None)
+        if stale:
+            logger.info(
+                "Dropped %d incomplete store page(s) for instance %d",
+                len(stale),
+                instance_id,
+            )
+
     def unregister_kv_cache(self, instance_id: int) -> None:
         """Unregister a non-GPU KV cache context for the given instance ID.
 
@@ -643,8 +716,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """Commit CPU chunks and publish completion, including failed commits.
 
         A large inline store arrives as several pages of the same prepared
-        key. The transfer completes on the page that reaches the last chunk,
-        or on the first failed page.
+        key. The transfer completes once every chunk of the key has been
+        covered by a successful page -- which holds for a single page, in-order
+        pages, and a pipelined worker whose last page arrives first -- or on
+        the first failed page.
 
         Args:
             key: Cache key for the token range to store.
@@ -662,10 +737,12 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance ID, or the page is outside the key's chunks.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
-        last_page = chunk_count == 0
+        total_chunks = max(1, (key.end - key.start) // entry.chunk_size)
         session = self._ctx.session_manager.get_or_create(key.request_id)
         st = None
         result = False
+        complete = False
+        chunk_range: tuple[int, int] = (0, total_chunks)
         try:
             chunk_range = self._page_range(
                 key, chunk_start, chunk_count, entry.chunk_size
@@ -680,12 +757,15 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 chunk_range=chunk_range,
             )
         finally:
-            if last_page or not result:
+            complete = self._store_page_completed(
+                instance_id, key, chunk_range, total_chunks, result
+            )
+            if complete:
                 st = session.extras.pop("store_start_time", None)
                 self._finish_transfer(
                     key, instance_id, EventType.MP_STORE_START, result
                 )
-        if last_page and st is not None and result:
+        if complete and st is not None and result:
             num_tokens = (
                 len(self._resolve_single_group_obj_keys(key)) * entry.chunk_size
             )
@@ -695,6 +775,53 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 time.perf_counter() - st,
             )
         return result
+
+    def _store_page_completed(
+        self,
+        instance_id: int,
+        key: IPCCacheServerKey,
+        chunk_range: tuple[int, int],
+        total_chunks: int,
+        result: bool,
+    ) -> bool:
+        """Record one store page and report whether the key is now complete.
+
+        A failed page ends the transfer immediately (the reservation is already
+        released by the strategy). A successful page contributes its chunk
+        range to the key's coverage; the transfer ends once every chunk of the
+        key has been covered, which holds whether the worker sends pages in
+        order, in one page, or pipelined out of order.
+
+        Args:
+            instance_id: Worker instance the page belongs to.
+            key: Cache key of the stored token range.
+            chunk_range: ``[start, end)`` chunk coverage of this page.
+            total_chunks: Chunks in the whole key.
+            result: Whether this page was written successfully.
+
+        Returns:
+            ``True`` when the transfer is complete and its end event should be
+            published.
+        """
+        store_key = (instance_id, key)
+        start, end = chunk_range
+        with self._store_coverage_lock:
+            if not result:
+                self._store_coverage.pop(store_key, None)
+                return True
+            if start <= 0 and end >= total_chunks:
+                # Single page covering the whole key: the common case.
+                self._store_coverage.pop(store_key, None)
+                return True
+            coverage = self._store_coverage.get(store_key)
+            if coverage is None or len(coverage) != total_chunks:
+                coverage = bytearray(total_chunks)
+                self._store_coverage[store_key] = coverage
+            coverage[start:end] = b"\x01" * max(0, end - start)
+            if coverage.count(0) == 0:
+                self._store_coverage.pop(store_key, None)
+                return True
+            return False
 
     def _page_range(
         self,
@@ -716,6 +843,110 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 f"the key's {total} chunks"
             )
         return chunk_start, end
+
+    # ------------------------------------------------------------------
+    # Raw data plane (one copy per tensor, one RPC per batch).
+    # See perf/DATA_PLANE_SPEC.md. These methods take already-decoded tensors
+    # that are views into the received frame, so nothing here re-serializes.
+    # They are reached through the out-of-tree gRPC service registered by
+    # ``register_grpc_services`` below and are not RPC-decorated themselves.
+    # ------------------------------------------------------------------
+
+    def commit_store_batch_raw(
+        self,
+        entries: "list[tuple[bytes, int, int, int, list[torch.Tensor]]]",
+    ) -> None:
+        """Write one batch of raw-framed entries.
+
+        Args:
+            entries: ``(key_bytes, instance_id, chunk_start, chunk_count,
+                tensors)`` per entry, in payload order. ``key_bytes`` is the
+                control plane's existing msgspec key encoding.
+
+        Raises:
+            ValueError: If an instance is unknown, uses a non-inline strategy,
+                has a multi-group layout, or a write does not complete.
+        """
+        for key_bytes, instance_id, chunk_start, chunk_count, tensors in entries:
+            key = msgspec.msgpack.decode(key_bytes, type=IPCCacheServerKey)
+            entry, strategy = self._resolve_for_transfer(instance_id)
+            if not isinstance(strategy, InlineTransferStrategy):
+                raise ValueError(
+                    "the raw data plane needs an inline instance; "
+                    f"instance {instance_id} is on a shared-memory strategy"
+                )
+            if self._group_keys_for(entry, key) is not None:
+                raise ValueError(
+                    "the raw data plane does not carry multi-group contexts"
+                )
+            start, end = self._page_range(key, chunk_start, chunk_count, entry.chunk_size)
+            obj_keys = self._resolve_single_group_obj_keys(key)[start:end]
+            if len(tensors) != len(obj_keys):
+                raise ValueError(
+                    f"a raw store page carries {len(tensors)} tensors for "
+                    f"{len(obj_keys)} chunks"
+                )
+            ok = strategy.write_decoded_chunks(
+                instance_id,
+                (start, end),
+                obj_keys,
+                tensors,
+                entry.metadata.layout_desc,
+            )
+            if not ok:
+                raise ValueError(
+                    f"a raw store page did not complete (instance {instance_id}, "
+                    f"chunks {start}..{end})"
+                )
+
+    def retrieve_batch_raw(
+        self,
+        entries: "list[tuple[bytes, int, int, int]]",
+    ) -> "list[list[torch.Tensor] | None]":
+        """Read one batch of raw-framed entries.
+
+        Args:
+            entries: ``(key_bytes, instance_id, chunk_start, chunk_count)``.
+
+        Returns:
+            Per entry, its chunks in order, or ``None`` for a miss.
+        """
+        out: list[list[torch.Tensor] | None] = []
+        for key_bytes, instance_id, chunk_start, chunk_count in entries:
+            key = msgspec.msgpack.decode(key_bytes, type=IPCCacheServerKey)
+            entry, strategy = self._resolve_for_transfer(instance_id)
+            if not isinstance(strategy, InlineTransferStrategy):
+                raise ValueError(
+                    "the raw data plane needs an inline instance; "
+                    f"instance {instance_id} is on a shared-memory strategy"
+                )
+            if self._group_keys_for(entry, key) is not None:
+                raise ValueError(
+                    "the raw data plane does not carry multi-group contexts"
+                )
+            start, end = self._page_range(key, chunk_start, chunk_count, entry.chunk_size)
+            g_keys = self._resolve_single_group_obj_keys(key)[start:end]
+            owners = (
+                self._ctx.get_read_owners(key.request_id)
+                if hasattr(self._ctx, "get_read_owners")
+                else None
+            )
+            out.append(strategy.read_decoded_chunks(g_keys, owners))
+        return out
+
+    def register_grpc_services(self, server: Any) -> None:
+        """Expose the raw data plane on this gRPC server.
+
+        The transport calls this for every module after the generated services
+        are added, so the raw methods sit beside them without touching the
+        protobuf schema.
+        """
+        # First Party
+        from lmcache.v1.multiprocess.modules.raw_transfer_service import (
+            register_raw_transfer_service,
+        )
+
+        register_raw_transfer_service(server, self)
 
     @request_handler(
         HandlerType.BLOCKING,
