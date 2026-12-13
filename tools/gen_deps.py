@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Write a wheel's runtime requirements, minus what a CPU-only server needs.
+
+Used by the Dockerfile. It lives in a file rather than an inline heredoc so the
+image can also be built with the classic Docker builder, which does not support
+multi-line ``RUN`` blocks.
+
+Every skip below is justified by how the code imports it:
+  cufile-python     imported inside gpu_connector/gds_backends (GPUDirect)
+  nvtx              try/except in common/utils.py, falls back to a no-op
+  transformers      imported lazily by the CLI bench tokenizer
+  huggingface-hub   imported lazily by the CLI bench dataset loader
+  pytest            a test dependency, not a runtime one
+  pyarrow           pulled in by the two bench helpers above
+``numba`` is kept: common/token_hasher.py imports ``njit`` at module scope.
+
+Usage:
+    python gen_deps.py <wheel-dir> <output-file>
+"""
+
+# Standard
+import glob
+import re
+import sys
+import zipfile
+
+SKIP_EXACT = {
+    "cufile-python",
+    "nvtx",
+    "transformers",
+    "huggingface-hub",
+    "pytest",
+    "pyarrow",
+}
+
+# Anything CUDA-shaped is refused by name, so a transitive requirement cannot
+# quietly bring the toolkit back into an image that is supposed to be CPU-only.
+SKIP_PREFIXES = ("torch", "nvidia-", "nvidia_", "triton", "cupy", "cuda-", "cuda_")
+
+
+def requirement_name(requirement: str) -> str:
+    """Return the bare package name of a ``Requires-Dist`` value."""
+    return re.split(r"[<>=!~;\[ ]", requirement, maxsplit=1)[0].strip().lower()
+
+
+def read_requirements(wheel_path: str) -> list[str]:
+    """Return every ``Requires-Dist`` line of a wheel, extras included."""
+    with zipfile.ZipFile(wheel_path) as archive:
+        metadata = next(
+            name for name in archive.namelist() if name.endswith("METADATA")
+        )
+        lines = archive.read(metadata).decode().splitlines()
+    return [
+        line.split(":", 1)[1].strip()
+        for line in lines
+        if line.startswith("Requires-Dist:")
+    ]
+
+
+def main(wheel_dir: str, out_path: str) -> int:
+    """Write the kept requirements to ``out_path``; return the exit code."""
+    wheels = sorted(glob.glob(f"{wheel_dir}/*.whl"))
+    if not wheels:
+        print(f"no wheel found in {wheel_dir}", file=sys.stderr)
+        return 1
+
+    keep: list[str] = []
+    dropped: set[str] = set()
+    for requirement in read_requirements(wheels[0]):
+        if "extra ==" in requirement:
+            continue
+        name = requirement_name(requirement)
+        if name in SKIP_EXACT or name.startswith(SKIP_PREFIXES):
+            dropped.add(name)
+        else:
+            keep.append(requirement)
+
+    with open(out_path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(keep) + "\n")
+
+    print(f"{len(keep)} runtime dependencies")
+    print(f"skipped for a CPU-only image: {sorted(dropped)}")
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+    sys.exit(main(sys.argv[1], sys.argv[2]))

@@ -53,12 +53,17 @@ ARG VERSION=0.0.0
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} \
     LMCACHE_SKIP_STORAGE_BACKENDS=1
 
+# grpcio-tools is pinned: it bundles the protoc that generates _proto_gen at
+# build time (those .py files are not committed), and a protoc newer than the
+# protobuf the wheel declares makes the generated modules refuse to import at
+# runtime ("gencode 7.35.1, runtime 6.33.6").
 RUN if [ -n "$TORCH_FIND_LINKS" ]; then \
       pip install --no-cache-dir torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
     else \
       pip install --no-cache-dir torch --index-url "${TORCH_INDEX}" ; \
     fi \
- && pip install --no-cache-dir ninja "setuptools>=77,<81" setuptools_scm wheel grpcio-tools pybind11 \
+ && pip install --no-cache-dir ninja "setuptools>=77,<81" setuptools_scm wheel \
+      "grpcio-tools==1.76.0" pybind11 \
  && pip wheel --no-build-isolation --no-deps -w /wheels .
 
 # The native raw data-plane extension: one copy per tensor instead of two, and
@@ -90,54 +95,10 @@ RUN if [ -d cpp ]; then \
  && ls -l /out
 
 # The wheel's runtime dependencies, minus what a CPU-only cache server does not
-# need: an image that carries CUDA is both larger and impossible to trust as
-# CPU-only, so the split is explicit here rather than left to whatever the
-# metadata happens to pull in.
-#
-# Each skip is justified by how the code imports it:
-#   cufile-python      imported inside gpu_connector/gds_backends (GPUDirect)
-#   nvtx               try/except in common/utils.py, falls back to a no-op
-#   transformers       imported lazily by the CLI bench tokenizer
-#   huggingface-hub    imported lazily by the CLI bench dataset loader
-#   pytest             a test dependency, not a runtime one
-# numba stays: common/token_hasher.py imports njit at module scope.
-RUN python - <<'PY'
-import glob
-import re
-import zipfile
-
-SKIP_EXACT = {
-    "cufile-python",
-    "nvtx",
-    "transformers",
-    "huggingface-hub",
-    "pytest",
-    "pyarrow",
-}
-SKIP_PREFIXES = ("torch", "nvidia-", "nvidia_", "triton", "cupy", "cuda-", "cuda_")
-
-wheel = glob.glob("/wheels/*.whl")[0]
-metadata = next(
-    name for name in zipfile.ZipFile(wheel).namelist() if name.endswith("METADATA")
-)
-lines = zipfile.ZipFile(wheel).read(metadata).decode().splitlines()
-keep, dropped = [], []
-for line in lines:
-    if not line.startswith("Requires-Dist:"):
-        continue
-    requirement = line.split(":", 1)[1].strip()
-    if "extra ==" in requirement:
-        continue
-    name = re.split(r"[<>=!~;\[ ]", requirement, maxsplit=1)[0].strip().lower()
-    if name in SKIP_EXACT or name.startswith(SKIP_PREFIXES):
-        dropped.append(name)
-    else:
-        keep.append(requirement)
-with open("/deps.txt", "w", encoding="utf-8") as handle:
-    handle.write("\n".join(keep) + "\n")
-print(f"{len(keep)} runtime dependencies")
-print(f"skipped for a CPU-only image: {sorted(set(dropped))}")
-PY
+# need. Extracting them is a script rather than an inline heredoc so the image
+# also builds with the classic Docker builder, which cannot parse a multi-line
+# RUN. The skip list and its justification live in tools/gen_deps.py.
+RUN python tools/gen_deps.py /wheels /deps.txt
 
 FROM python:${PYTHON_VERSION}-slim AS runtime
 
