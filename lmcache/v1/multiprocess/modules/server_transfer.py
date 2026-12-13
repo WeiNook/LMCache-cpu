@@ -6,8 +6,6 @@ from _thread import LockType
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 import abc
-import os
-import time
 
 # Third Party
 import torch
@@ -39,14 +37,6 @@ if TYPE_CHECKING:
 TransferKey = tuple[int, IPCCacheServerKey, tuple[tuple[str, str], ...]]
 
 logger = init_logger(__name__)
-
-_DBG_TIMING = os.environ.get("LMCACHE_DBG_TIMING") == "1"
-
-
-def _dbg(msg: str, *args: object) -> None:
-    """Print a stage timing when LMCACHE_DBG_TIMING=1."""
-    if _DBG_TIMING:
-        print(f"[DBG][server pid={os.getpid()}] " + (msg % args), flush=True)
 
 
 def _dtype_to_name(dtype: torch.dtype) -> str:
@@ -246,30 +236,6 @@ class InlineTransferStrategy(TransferStrategy):
         """
         return PrepareStoreResponse(context={})
 
-    def write_decoded_chunks(
-        self,
-        instance_id: int,
-        chunk_range: tuple[int, int],
-        obj_keys: list[ObjectKey],
-        chunks: list[torch.Tensor],
-        layout_desc: Any,
-    ) -> bool:
-        """Write already-decoded tensors (raw data plane, one copy per tensor).
-
-        The raw frame hands over tensors that are views into the received
-        buffer, so this path skips msgpack/protobuf entirely and goes straight
-        to the same reserve/copy/finish sequence the inline path uses.
-        """
-        return self._write_chunks(instance_id, obj_keys, chunks, layout_desc)
-
-    def read_decoded_chunks(
-        self,
-        g_keys: list[ObjectKey],
-        owners: "dict[ObjectKey, int] | None",
-    ) -> "list[torch.Tensor] | None":
-        """Return the prefetched chunks themselves (raw data plane, no encode)."""
-        return self._read_group(g_keys, owners)
-
     def _write_chunks(
         self,
         instance_id: int,
@@ -422,18 +388,13 @@ class InlineTransferStrategy(TransferStrategy):
         obj_keys = resolve_obj_keys(key)
         if chunk_range is not None:
             obj_keys = obj_keys[chunk_range[0] : chunk_range[1]]
-        _t0 = time.perf_counter()
         chunks = decode_tensors(
             cpu_data,
             expected_shape=context.layout_desc.shapes[0],
             expected_dtype=context.layout_desc.dtypes[0],
             expected_count=len(obj_keys),
         )
-        _t1 = time.perf_counter()
-        _dbg("commit_store: decode %.1f ms (%d bytes)", (_t1 - _t0) * 1e3, len(cpu_data))
-        ok = self._write_chunks(instance_id, obj_keys, chunks, context.layout_desc)
-        _dbg("commit_store: write %.1f ms", (time.perf_counter() - _t1) * 1e3)
-        return ok
+        return self._write_chunks(instance_id, obj_keys, chunks, context.layout_desc)
 
     def prepare_retrieve(
         self,
@@ -477,22 +438,14 @@ class InlineTransferStrategy(TransferStrategy):
 
         if grouped:
             firsts = list(group_first_chunk) or [0] * len(group_keys)
-            _t0 = time.perf_counter()
             data = encode_grouped_tensors(
                 [
                     (list(range(first, first + len(chunks))), chunks)
                     for first, chunks in zip(firsts, group_chunks, strict=True)
                 ]
             )
-            _dbg("prepare_retrieve: encode %.1f ms", (time.perf_counter() - _t0) * 1e3)
         else:
-            _t0 = time.perf_counter()
             data = encode_tensors(group_chunks[0])
-            _dbg(
-                "prepare_retrieve: encode %.1f ms (%d bytes)",
-                (time.perf_counter() - _t0) * 1e3,
-                len(data),
-            )
         return PrepareRetrieveResponse(success=True, data=data, context={})
 
     def _read_group(
@@ -515,16 +468,10 @@ class InlineTransferStrategy(TransferStrategy):
                     return None
                 prefetched_keys = g_keys[: len(maybe_memory_objs)]
                 chunks: list[torch.Tensor] = []
-                _t0 = time.perf_counter()
                 for memory_obj in maybe_memory_objs:
                     if memory_obj.tensor is None:
                         return None
                     chunks.append(memory_obj.tensor.cpu().clone())
-                _dbg(
-                    "read_group: clone %d chunks %.1f ms",
-                    len(chunks),
-                    (time.perf_counter() - _t0) * 1e3,
-                )
                 return chunks
         finally:
             if prefetched_keys:

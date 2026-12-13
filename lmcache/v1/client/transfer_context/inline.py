@@ -4,34 +4,17 @@
 # Standard
 from typing import cast
 import math
-import os
-import time
-import warnings
 
 # Third Party
-import msgspec
 import torch
 
 # First Party
-from lmcache.v1.common.logging import init_logger
 from lmcache.v1.client.transfer_context.base import (
     EngineDrivenContext,
 )
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.transport.request_client import RequestClient
-from lmcache.v1.transport.raw_frame import (
-    DTYPE_BY_ID,
-    DTYPE_IDS,
-    KIND_RESPONSE,
-    KIND_RETRIEVE,
-    KIND_STORE,
-    FrameEntry,
-    FrameError,
-    TensorSpec,
-    build_frame,
-    decode_frame,
-)
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     decode_tensors,
@@ -42,59 +25,6 @@ from lmcache.v1.transport.tensor_wire import (
 # Tensor bytes per inline message. gRPC rejects messages over 2 GiB and ZMQ's
 # msgpack over 4 GiB; 64-256 MiB pages measured as fast as one message.
 INLINE_PAGE_BYTES = 128 * 1024 * 1024
-
-
-
-logger = init_logger(__name__)
-
-# The raw data plane is opt-in: on a Python client its two unavoidable copies
-# (frame build + the ``bytes`` body gRPC requires) offset the protobuf saving,
-# so the default stays on the proven protobuf path. A C++ peer that can hand its
-# own buffer to the transport, or a batch larger than one RPC's worth, is where
-# it pays. See perf/DATA_PLANE_SPEC.md.
-_RAW_PLANE_ENABLED = os.environ.get("LMCACHE_RAW_PLANE", "").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
-
-_RAW_MISS = object()
-
-_RAW_DTYPES = {
-    torch.uint8: "uint8",
-    torch.int8: "int8",
-    torch.float16: "float16",
-    torch.bfloat16: "bfloat16",
-    torch.float32: "float32",
-    torch.float8_e4m3fn: "fp8_e4m3",
-}
-
-
-def _raw_spec(tensor: torch.Tensor) -> TensorSpec:
-    """Describe one tensor for the raw frame."""
-    for dtype, name in _RAW_DTYPES.items():
-        if tensor.dtype is dtype:
-            return TensorSpec(
-                dtype=DTYPE_IDS[name],
-                shape=tuple(int(dim) for dim in tensor.shape),
-                nbytes=tensor.numel() * tensor.element_size(),
-            )
-    raise FrameError(f"unsupported tensor dtype {tensor.dtype}")
-
-
-def _raw_source(tensor: torch.Tensor):
-    """A tensor's bytes as a uint8 numpy view (fp8 has no numpy dtype)."""
-    return tensor.reshape(-1).view(torch.uint8).numpy()
-
-
-def _raw_tensor(view: memoryview, spec: TensorSpec) -> torch.Tensor:
-    """A zero-copy tensor over one payload view."""
-    dtype = {name: dt for dt, name in _RAW_DTYPES.items()}[DTYPE_BY_ID[spec.dtype]]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        tensor = torch.frombuffer(view, dtype=dtype)
-    return tensor.reshape(spec.shape) if tuple(tensor.shape) != spec.shape else tensor
 
 
 def _pages(sizes: list[int]) -> list[tuple[int, int]]:
@@ -145,8 +75,6 @@ class EngineDrivenContextInline(EngineDrivenContext):
         mq_timeout: float,
     ) -> None:
         super().__init__(metadata, req_client, mq_timeout)
-        # None = not probed yet; the first use decides and sticks.
-        self._raw_ok: bool | None = None
 
     def prepare_store(
         self, key: IPCCacheServerKey, instance_id: int
@@ -188,9 +116,6 @@ class EngineDrivenContextInline(EngineDrivenContext):
         else:
             sizes = [tensor.nbytes for tensor in flat]
         pages = _pages(sizes)
-        # The raw plane carries single-group contexts only (spec D1).
-        if not grouped and self._commit_store_raw(key, instance_id, flat, pages) is True:
-            return True
         for i, (start, end) in enumerate(pages):
             if grouped:
                 payload = encode_grouped_tensors(
@@ -218,98 +143,6 @@ class EngineDrivenContextInline(EngineDrivenContext):
                 return False
         return True
 
-    def _commit_store_raw(
-        self,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        chunks: "list[torch.Tensor]",
-        pages: list[tuple[int, int]],
-    ) -> "bool | None":
-        """Commit every page as one raw batch.
-
-        Returns:
-            ``True`` on success, ``None`` when the server has no raw plane (the
-            caller then runs the protobuf path), and raises on a real failure.
-        """
-        if not _RAW_PLANE_ENABLED or self._raw_ok is False:
-            return None
-        caller = getattr(self.req_client, "commit_store_batch_raw", None)
-        if caller is None:
-            self._raw_ok = False
-            return None
-        key_bytes = msgspec.msgpack.encode(key)
-        entries: list[FrameEntry] = []
-        sources = []
-        for i, (start, end) in enumerate(pages):
-            page = chunks[start:end]
-            entries.append(
-                FrameEntry(
-                    key=key_bytes,
-                    instance_id=instance_id,
-                    chunk_start=start,
-                    chunk_count=_page_count(pages, i),
-                    tensors=[_raw_spec(tensor) for tensor in page],
-                )
-            )
-            sources.extend(_raw_source(tensor) for tensor in page)
-        try:
-            frame = build_frame(KIND_STORE, entries, sources)
-        except FrameError:
-            self._raw_ok = False
-            return None
-        body = bytes(frame)
-        try:
-            # gRPC requires exactly ``bytes`` for a request body, so the
-            # bytearray built above is converted once more here. A C++ peer can
-            # hand its own buffer straight to the transport and skip this.
-            caller(body, self.mq_timeout)
-        except NotImplementedError:
-            self._raw_ok = False
-            logger.info("Raw data plane unavailable; using the protobuf transfer path")
-            return None
-        if self._raw_ok is not True:
-            logger.info("Raw data plane engaged for store and retrieve")
-        self._raw_ok = True
-        return True
-
-    def _prepare_retrieve_raw(
-        self, key: IPCCacheServerKey, instance_id: int
-    ) -> "list[torch.Tensor] | None | object":
-        """Retrieve the whole key as one raw batch; ``_RAW_MISS`` on no plane."""
-        if not _RAW_PLANE_ENABLED or self._raw_ok is False:
-            return _RAW_MISS
-        caller = getattr(self.req_client, "retrieve_batch_raw", None)
-        if caller is None:
-            self._raw_ok = False
-            return _RAW_MISS
-        entry = FrameEntry(
-            key=msgspec.msgpack.encode(key),
-            instance_id=instance_id,
-            chunk_start=0,
-            chunk_count=0,
-            tensors=[],
-        )
-        try:
-            request = build_frame(KIND_RETRIEVE, [entry], [])
-            response = caller(bytes(request), self.mq_timeout)
-        except NotImplementedError:
-            self._raw_ok = False
-            return _RAW_MISS
-        decoded = decode_frame(response)
-        if decoded.kind != KIND_RESPONSE or not decoded.entries:
-            self._raw_ok = False
-            return _RAW_MISS
-        self._raw_ok = True
-        first = decoded.entries[0]
-        if not first.tensors:
-            return None
-        offset = 0
-        out: list[torch.Tensor] = []
-        for spec in first.tensors:
-            out.append(_raw_tensor(decoded.views[offset], spec))
-            offset += 1
-        return out
-
     def prepare_retrieve(
         self, key: IPCCacheServerKey, instance_id: int, expected_count: int
     ) -> list[torch.Tensor] | None:
@@ -324,10 +157,6 @@ class EngineDrivenContextInline(EngineDrivenContext):
         Returns:
             Chunks on hit, or None on miss/timeout.
         """
-        raw = self._prepare_retrieve_raw(key, instance_id)
-        if raw is not _RAW_MISS:
-            return cast("list[torch.Tensor] | None", raw)
-
         shape = self.metadata.layout_desc.shapes[0]
         dtype = self.metadata.layout_desc.dtypes[0]
         pages = _pages([math.prod(shape) * dtype.itemsize] * expected_count)
