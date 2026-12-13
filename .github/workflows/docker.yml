@@ -64,6 +64,18 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # A compiled extension can build cleanly and still fail to load (missing
+      # shared library, wrong ABI). This is the only check that runs it.
+      - name: Verify the native data plane loads
+        run: |
+          IMAGE="${{ fromJSON(steps.meta.outputs.json).tags[0] }}"
+          docker run --rm --entrypoint python "$IMAGE" -c "
+          from lmcache.v1.transport import _lmcache_transfer as native
+          print('native data plane ok:', sorted(native.DTYPE_IDS.items()))
+          c = native.TransferClient('127.0.0.1:1', b'0' * 16, 50)
+          print('client constructed:', type(c).__name__)
+          "
+
       - name: Summary
         run: |
           {
