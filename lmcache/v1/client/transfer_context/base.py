@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from typing import TYPE_CHECKING
 import inspect
+import os
 import threading
 import time
 
@@ -310,8 +311,46 @@ def create_engine_driven_context(
     # Local
     from .inline import EngineDrivenContextInline
 
+    native = _native_transfer(req_client)
+    if native is not None:
+        try:
+            # Local
+            from .cpp_inline import EngineDrivenContextCppInline
+
+            return EngineDrivenContextCppInline(
+                metadata, req_client, mq_timeout, native
+            )
+        except Exception:
+            logger.warning(
+                "Failed to initialise the native raw data plane, "
+                "using the Python inline path",
+                exc_info=True,
+            )
+
     logger.info("Creating EngineDrivenContextInline")
     return EngineDrivenContextInline(metadata, req_client, mq_timeout)
+
+
+def _native_transfer(req_client: RequestClient) -> object | None:
+    """Return the compiled raw-plane module when this client should use it.
+
+    Opt out with ``LMCACHE_CPP_TRANSFER=0``. The native path only applies to a
+    gRPC client: a ZMQ client has no target string and no second channel to
+    open, so it keeps its own transport untouched.
+    """
+    if os.environ.get("LMCACHE_CPP_TRANSFER", "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return None
+    if not hasattr(req_client, "grpc_target"):
+        return None
+    # Local
+    from .cpp_inline import load_native
+
+    return load_native()
 
 
 # ---------------------------------------------------------------------------

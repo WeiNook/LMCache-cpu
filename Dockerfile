@@ -18,6 +18,7 @@ ENV PIP_NO_CACHE_DIR=1 \
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential cmake git \
+      libgrpc++-dev libprotobuf-dev protobuf-compiler-grpc pkg-config \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -33,6 +34,15 @@ ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} \
 RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX} \
  && pip install --no-cache-dir ninja "setuptools>=77,<81" setuptools_scm wheel grpcio-tools \
  && pip wheel --no-build-isolation --no-deps -w /wheels .
+
+# The native raw data-plane extension: one copy per tensor instead of two, and
+# no protobuf/msgpack on the bulk path. Built here so the runtime stage needs
+# no compiler, and only the runtime library (not the -dev package).
+RUN cd cpp \
+ && g++ -O3 -std=c++17 -shared -fPIC $(python -m pybind11 --includes) bindings.cpp \
+      -o "_lmcache_transfer$(python3-config --extension-suffix)" \
+      $(pkg-config --cflags --libs grpc++ protobuf) -lpthread \
+ && ls -l _lmcache_transfer*.so
 
 # The wheel's runtime dependencies, minus torch (installed separately so it
 # comes from the CPU index) and minus extras.
@@ -68,12 +78,16 @@ ENV PIP_NO_CACHE_DIR=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     LMCACHE_DISABLE_BANNER=1
 
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libgrpc++1 libprotobuf32 \
+ && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX}
 
 COPY --from=build /deps.txt /tmp/deps.txt
 COPY --from=build /wheels /wheels
 RUN pip install --no-cache-dir -r /tmp/deps.txt \
  && pip install --no-cache-dir --no-deps /wheels/*.whl \
+ && cp /src/cpp/_lmcache_transfer*.so "$(python -c 'import lmcache.v1.transport as m, os; print(os.path.dirname(m.__file__))')" \
  && rm -rf /wheels /tmp/deps.txt
 
 # A cache server: run unprivileged. Mount /dev/shm and pass --shm-name when the

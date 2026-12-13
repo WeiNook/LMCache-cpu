@@ -10,6 +10,9 @@ import os
 import time
 
 # Third Party
+import msgspec
+
+# Third Party
 import torch
 
 # First Party
@@ -43,6 +46,7 @@ from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
 # Local
 from .server_transfer import (
+    InlineTransferStrategy,
     TransferKey,
     TransferStrategy,
     create_transfer_strategy,
@@ -839,6 +843,110 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 f"the key's {total} chunks"
             )
         return chunk_start, end
+
+    # ------------------------------------------------------------------
+    # Raw data plane (one copy per tensor, one RPC per batch).
+    # See perf/DATA_PLANE_SPEC.md. These methods take already-decoded tensors
+    # that are views into the received frame, so nothing here re-serializes.
+    # They are reached through the out-of-tree gRPC service registered by
+    # ``register_grpc_services`` below and are not RPC-decorated themselves.
+    # ------------------------------------------------------------------
+
+    def commit_store_batch_raw(
+        self,
+        entries: "list[tuple[bytes, int, int, int, list[torch.Tensor]]]",
+    ) -> None:
+        """Write one batch of raw-framed entries.
+
+        Args:
+            entries: ``(key_bytes, instance_id, chunk_start, chunk_count,
+                tensors)`` per entry, in payload order. ``key_bytes`` is the
+                control plane's existing msgspec key encoding.
+
+        Raises:
+            ValueError: If an instance is unknown, uses a non-inline strategy,
+                has a multi-group layout, or a write does not complete.
+        """
+        for key_bytes, instance_id, chunk_start, chunk_count, tensors in entries:
+            key = msgspec.msgpack.decode(key_bytes, type=IPCCacheServerKey)
+            entry, strategy = self._resolve_for_transfer(instance_id)
+            if not isinstance(strategy, InlineTransferStrategy):
+                raise ValueError(
+                    "the raw data plane needs an inline instance; "
+                    f"instance {instance_id} is on a shared-memory strategy"
+                )
+            if self._group_keys_for(entry, key) is not None:
+                raise ValueError(
+                    "the raw data plane does not carry multi-group contexts"
+                )
+            start, end = self._page_range(key, chunk_start, chunk_count, entry.chunk_size)
+            obj_keys = self._resolve_single_group_obj_keys(key)[start:end]
+            if len(tensors) != len(obj_keys):
+                raise ValueError(
+                    f"a raw store page carries {len(tensors)} tensors for "
+                    f"{len(obj_keys)} chunks"
+                )
+            ok = strategy.write_decoded_chunks(
+                instance_id,
+                (start, end),
+                obj_keys,
+                tensors,
+                entry.metadata.layout_desc,
+            )
+            if not ok:
+                raise ValueError(
+                    f"a raw store page did not complete (instance {instance_id}, "
+                    f"chunks {start}..{end})"
+                )
+
+    def retrieve_batch_raw(
+        self,
+        entries: "list[tuple[bytes, int, int, int]]",
+    ) -> "list[list[torch.Tensor] | None]":
+        """Read one batch of raw-framed entries.
+
+        Args:
+            entries: ``(key_bytes, instance_id, chunk_start, chunk_count)``.
+
+        Returns:
+            Per entry, its chunks in order, or ``None`` for a miss.
+        """
+        out: list[list[torch.Tensor] | None] = []
+        for key_bytes, instance_id, chunk_start, chunk_count in entries:
+            key = msgspec.msgpack.decode(key_bytes, type=IPCCacheServerKey)
+            entry, strategy = self._resolve_for_transfer(instance_id)
+            if not isinstance(strategy, InlineTransferStrategy):
+                raise ValueError(
+                    "the raw data plane needs an inline instance; "
+                    f"instance {instance_id} is on a shared-memory strategy"
+                )
+            if self._group_keys_for(entry, key) is not None:
+                raise ValueError(
+                    "the raw data plane does not carry multi-group contexts"
+                )
+            start, end = self._page_range(key, chunk_start, chunk_count, entry.chunk_size)
+            g_keys = self._resolve_single_group_obj_keys(key)[start:end]
+            owners = (
+                self._ctx.get_read_owners(key.request_id)
+                if hasattr(self._ctx, "get_read_owners")
+                else None
+            )
+            out.append(strategy.read_decoded_chunks(g_keys, owners))
+        return out
+
+    def register_grpc_services(self, server: Any) -> None:
+        """Expose the raw data plane on this gRPC server.
+
+        The transport calls this for every module after the generated services
+        are added, so the raw methods sit beside them without touching the
+        protobuf schema.
+        """
+        # First Party
+        from lmcache.v1.multiprocess.modules.raw_transfer_service import (
+            register_raw_transfer_service,
+        )
+
+        register_raw_transfer_service(server, self)
 
     @request_handler(
         HandlerType.BLOCKING,

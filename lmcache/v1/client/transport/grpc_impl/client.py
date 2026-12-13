@@ -141,6 +141,21 @@ class GrpcMultiprocessClient(RequestClient):
             )
         self._metadata = ((CLIENT_ID_METADATA_KEY, uuid.uuid4().bytes),)
 
+    @property
+    def affinity_client_id(self) -> bytes:
+        """The id this client sends so its handlers share one worker.
+
+        A second channel to the same server (the raw data plane opens one) must
+        reuse it, or the server routes the two halves of a key to different
+        workers.
+        """
+        return self._metadata[0][1]
+
+    @property
+    def grpc_target(self) -> str:
+        """Target string an additional channel needs to reach this server."""
+        return parse_grpc_target(self._server_url)
+
     def __getattr__(self, name: str) -> ClientRpcCallable:
         """Resolve a generated RPC as a method-oriented client call."""
         rpc = self._rpc_methods.get(name)
