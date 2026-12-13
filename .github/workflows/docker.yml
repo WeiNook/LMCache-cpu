@@ -159,6 +159,53 @@ jobs:
           print('client constructed:', type(c).__name__)
           "
 
+      # An image can build, load its extension and still ship a CUDA runtime
+      # pulled in by a transitive requirement. This checks what actually landed.
+      - name: Verify the image is CPU-only
+        run: |
+          set -euo pipefail
+          IMAGE="${{ fromJSON(steps.meta.outputs.json).tags[0] }}"
+          docker run --rm --entrypoint python "$IMAGE" -c "
+          import importlib.util as u, sys
+          bad = [n for n in ('nvidia', 'triton', 'cupy', 'cuda', 'cufile', 'nvtx')
+                 if u.find_spec(n) is not None]
+          print('cuda-shaped packages:', bad or 'none')
+          if bad:
+              sys.exit('a CPU-only image must not carry: ' + ', '.join(bad))
+          import torch
+          print('torch', torch.__version__, '| cuda available:', torch.cuda.is_available())
+          "
+          docker image inspect "$IMAGE" --format '{{.Size}}' \
+            | awk '{printf "image size: %.0f MB\n", $1/1024/1024}'
+
+      # Trimming dependencies is only safe if the server still starts; a lazy
+      # import can still fail at boot.
+      - name: Verify the server starts
+        run: |
+          set -euo pipefail
+          IMAGE="${{ fromJSON(steps.meta.outputs.json).tags[0] }}"
+          docker rm -f lmc-smoke >/dev/null 2>&1 || true
+          docker run -d --name lmc-smoke --entrypoint lmcache "$IMAGE" server \
+            --l1-size-gb 1 --transport grpc --port 5599 --http-port 8099 \
+            --supported-transfer-mode auto
+          ok=""
+          for _ in $(seq 1 30); do
+            if docker exec lmc-smoke python -c \
+                 "import socket; socket.create_connection(('127.0.0.1', 5599), 2)" 2>/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            docker logs lmc-smoke
+            docker rm -f lmc-smoke >/dev/null 2>&1 || true
+            echo "server did not start listening within 60s" >&2
+            exit 1
+          fi
+          echo "server is listening on 5599"
+          docker rm -f lmc-smoke >/dev/null
+
       - name: Summary
         run: |
           set -euo pipefail
