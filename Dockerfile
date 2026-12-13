@@ -38,11 +38,19 @@ RUN pip install --no-cache-dir torch --index-url ${TORCH_INDEX} \
 # The native raw data-plane extension: one copy per tensor instead of two, and
 # no protobuf/msgpack on the bulk path. Built here so the runtime stage needs
 # no compiler, and only the runtime library (not the -dev package).
-RUN cd cpp \
- && g++ -O3 -std=c++17 -shared -fPIC $(python -m pybind11 --includes) bindings.cpp \
-      -o "_lmcache_transfer$(python3-config --extension-suffix)" \
-      $(pkg-config --cflags --libs grpc++ protobuf) -lpthread \
- && ls -l _lmcache_transfer*.so
+#
+# A ref without cpp/ (the default branch before this lands) builds no extension
+# and the client falls back to its Python path, so the same Dockerfile serves
+# both.
+RUN if [ -d cpp ]; then \
+      cd cpp \
+      && g++ -O3 -std=c++17 -shared -fPIC $(python -m pybind11 --includes) bindings.cpp \
+           -o "_lmcache_transfer$(python3-config --extension-suffix)" \
+           $(pkg-config --cflags --libs grpc++ protobuf) -lpthread \
+      && ls -l _lmcache_transfer*.so ; \
+    else \
+      echo "cpp/ not present in this ref: building without the native extension" ; \
+    fi
 
 # The wheel's runtime dependencies, minus torch (installed separately so it
 # comes from the CPU index) and minus extras.
@@ -87,7 +95,10 @@ COPY --from=build /deps.txt /tmp/deps.txt
 COPY --from=build /wheels /wheels
 RUN pip install --no-cache-dir -r /tmp/deps.txt \
  && pip install --no-cache-dir --no-deps /wheels/*.whl \
- && cp /src/cpp/_lmcache_transfer*.so "$(python -c 'import lmcache.v1.transport as m, os; print(os.path.dirname(m.__file__))')" \
+ && if ls /src/cpp/_lmcache_transfer*.so >/dev/null 2>&1; then \
+      cp /src/cpp/_lmcache_transfer*.so \
+         "$(python -c 'import lmcache.v1.transport as m, os; print(os.path.dirname(m.__file__))')" ; \
+    fi \
  && rm -rf /wheels /tmp/deps.txt
 
 # A cache server: run unprivileged. Mount /dev/shm and pass --shm-name when the
