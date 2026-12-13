@@ -159,6 +159,23 @@ jobs:
           print('client constructed:', type(c).__name__)
           "
 
+      # Runs only when the load failed: prints what the extension needs and
+      # what the loader can see, so the next fix does not need a guess.
+      - name: Diagnose a load failure
+        if: failure()
+        run: |
+          IMAGE="${{ fromJSON(steps.meta.outputs.json).tags[0] }}"
+          docker run --rm --entrypoint sh "$IMAGE" -c '
+          SO=$(ls /usr/local/lib/python*/site-packages/lmcache/v1/transport/_lmcache_transfer*.so 2>/dev/null | head -1)
+          echo "extension: ${SO:-not copied into site-packages}"
+          [ -n "$SO" ] && ldd "$SO" 2>&1 | head -30 || true
+          echo "--- native library dir ---"
+          ls /opt/lmcache-native 2>/dev/null | wc -l || echo missing
+          ls /opt/lmcache-native 2>/dev/null | grep -E "absl_raw|grpc\+\+" | head -5 || true
+          echo "--- loader cache ---"
+          ldconfig -p 2>/dev/null | grep -cE "grpc|absl" || true
+          ' || true
+
       # An image can build, load its extension and still ship a CUDA runtime
       # pulled in by a transitive requirement. This checks what actually landed.
       - name: Verify the image is CPU-only
