@@ -67,13 +67,15 @@ PYBIND11_MODULE(_lmcache_transfer, m) {
           "retrieve",
           [](lmc::TransferClient& self, const std::string& key, std::uint64_t instance_id,
              std::uint32_t chunk_start, std::uint32_t chunk_count) -> py::object {
-            std::optional<std::string> payload;
+            std::optional<lmc::TransferClient::RetrievedPayload> payload;
             {
               py::gil_scoped_release release;
               payload = self.Retrieve(key, instance_id, chunk_start, chunk_count);
             }
             if (!payload) return py::none();
-            return py::bytes(*payload);
+            // One copy, into an immutable bytes. The frame itself stays in the
+            // transport's buffer, so nothing is joined or copied twice.
+            return py::bytes(static_cast<const char*>(payload->data), payload->size);
           },
           py::arg("key"), py::arg("instance_id"), py::arg("chunk_start"), py::arg("chunk_count"));
 

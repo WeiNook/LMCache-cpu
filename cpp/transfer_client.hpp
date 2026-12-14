@@ -108,13 +108,26 @@ class TransferClient {
     return *reinterpret_cast<const std::uint8_t*>(slices[0].begin()) == 1;
   }
 
+  /// A retrieve payload plus the transport buffer it points into.
+  ///
+  /// ``slices``/``owned`` keep the memory alive; ``data`` and ``size`` address
+  /// the tensor bytes inside it. A caller must copy them out before this goes
+  /// out of scope, and must not touch ``data`` after a move of ``owned``.
+  struct RetrievedPayload {
+    std::vector<grpc::Slice> slices;
+    std::string owned;
+    const void* data = nullptr;
+    std::size_t size = 0;
+  };
+
   /// Send one retrieve page.
   ///
   /// Returns the payload bytes (every tensor back to back) on a hit, an empty
   /// optional on a miss or deadline, and throws UnimplementedError when the
   /// server has no raw plane.
-  std::optional<std::string> Retrieve(const std::string& key, std::uint64_t instance_id,
-                                      std::uint32_t chunk_start, std::uint32_t chunk_count) {
+  std::optional<RetrievedPayload> Retrieve(const std::string& key, std::uint64_t instance_id,
+                                           std::uint32_t chunk_start,
+                                           std::uint32_t chunk_count) {
     Entry entry;
     entry.key = key;
     entry.instance_id = instance_id;
@@ -131,9 +144,27 @@ class TransferClient {
     if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED) return std::nullopt;
     if (!status.ok()) ThrowFor(status);
 
-    // gRPC may hand the body over as several slices; the parser needs one range.
     std::vector<grpc::Slice> slices;
     response.Dump(&slices);
+
+    // One slice is the common case and lets the frame be parsed where gRPC put
+    // it, so the payload is handed back as a view instead of a copy.
+    if (slices.size() == 1) {
+      const auto* base = reinterpret_cast<const std::uint8_t*>(slices[0].begin());
+      const auto decoded = DecodeFrame(base, slices[0].size());
+      if (decoded.kind != kKindResponse) throw FrameError("expected a response frame");
+      if (decoded.entries.empty() || decoded.entries[0].tensors.empty()) return std::nullopt;
+
+      std::size_t payload = 0;
+      for (const auto& tensor : decoded.entries[0].tensors) payload += tensor.nbytes;
+      RetrievedPayload out;
+      out.data = decoded.entries[0].tensors.front().data;
+      out.size = payload;
+      out.slices = std::move(slices);
+      return out;
+    }
+
+    // Split body: join once, then point into the joined buffer.
     std::string body;
     std::size_t total = 0;
     for (const auto& piece : slices) total += piece.size();
@@ -151,7 +182,14 @@ class TransferClient {
     for (const auto& tensor : decoded.entries[0].tensors) payload += tensor.nbytes;
     const auto* start =
         static_cast<const std::uint8_t*>(decoded.entries[0].tensors.front().data);
-    return std::string(reinterpret_cast<const char*>(start), payload);
+    // Offset before the move: large strings keep their buffer, but computing
+    // the offset makes that independent of the implementation's move policy.
+    const std::size_t offset = static_cast<std::size_t>(start - reinterpret_cast<const std::uint8_t*>(body.data()));
+    RetrievedPayload out;
+    out.owned = std::move(body);
+    out.data = out.owned.data() + offset;
+    out.size = payload;
+    return out;
   }
 
  private:
