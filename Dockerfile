@@ -60,12 +60,12 @@ ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} \
 # --no-deps: torch declares sympy and networkx for its compiler stack, which a
 # cache server never uses. Install the parts torch actually imports at runtime.
 RUN if [ -n "$TORCH_FIND_LINKS" ]; then \
-      pip install --no-cache-dir --no-deps torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
+      pip install --no-cache-dir --timeout 120 --retries 8 --no-deps torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
     else \
-      pip install --no-cache-dir --no-deps torch --index-url "${TORCH_INDEX}" ; \
+      pip install --no-cache-dir --timeout 120 --retries 8 --no-deps torch --index-url "${TORCH_INDEX}" ; \
     fi \
- && pip install --no-cache-dir filelock typing-extensions fsspec jinja2 \
- && pip install --no-cache-dir ninja "setuptools>=77,<81" setuptools_scm wheel \
+ && pip install --no-cache-dir --timeout 120 --retries 8 filelock typing-extensions fsspec jinja2 \
+ && pip install --no-cache-dir --timeout 120 --retries 8 ninja "setuptools>=77,<81" setuptools_scm wheel \
       "grpcio-tools==1.76.0" pybind11 \
  && pip wheel --no-build-isolation --no-deps -w /wheels .
 
@@ -120,11 +120,11 @@ ENV PIP_NO_CACHE_DIR=1 \
 # --no-deps: torch declares sympy and networkx for its compiler stack, which a
 # cache server never uses. Install the parts torch actually imports at runtime.
 RUN if [ -n "$TORCH_FIND_LINKS" ]; then \
-      pip install --no-cache-dir --no-deps torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
+      pip install --no-cache-dir --timeout 120 --retries 8 --no-deps torch --no-index --find-links "$TORCH_FIND_LINKS" ; \
     else \
-      pip install --no-cache-dir --no-deps torch --index-url "${TORCH_INDEX}" ; \
+      pip install --no-cache-dir --timeout 120 --retries 8 --no-deps torch --index-url "${TORCH_INDEX}" ; \
     fi \
- && pip install --no-cache-dir filelock typing-extensions fsspec jinja2
+ && pip install --no-cache-dir --timeout 120 --retries 8 filelock typing-extensions fsspec jinja2
 
 COPY --from=build /deps.txt /tmp/deps.txt
 COPY --from=build /wheels /wheels
@@ -141,8 +141,8 @@ RUN echo "/opt/lmcache-native" > /etc/ld.so.conf.d/lmcache-native.conf \
       ldconfig -p | grep -q "libgrpc" \
       && echo "loader resolves the native libraries from /opt/lmcache-native" ; \
     fi
-RUN pip install --no-cache-dir -r /tmp/deps.txt \
- && pip install --no-cache-dir --no-deps /wheels/*.whl \
+RUN pip install --no-cache-dir --timeout 120 --retries 8 -r /tmp/deps.txt \
+ && pip install --no-cache-dir --timeout 120 --retries 8 --no-deps /wheels/*.whl \
  && if ls /out/*.so >/dev/null 2>&1; then \
       cp /out/*.so \
          "$(python -c 'import lmcache.v1.transport as m, os; print(os.path.dirname(m.__file__))')" ; \
