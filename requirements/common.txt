@@ -27,8 +27,11 @@ py-cpuinfo
 pytest
 pyyaml
 pyzmq >= 25.0.0
-grpcio>=1.78.0
-grpcio-observability==1.78.0; platform_system == "Linux"
+# Exact, not a floor: grpcio-observability ships a compiled extension that
+# links against this specific grpcio; a mismatched pair segfaults at the
+# first register (measured: grpcio 1.86 + observability 1.78 -> SIGSEGV).
+grpcio==1.86.0
+grpcio-observability==1.86.0; platform_system == "Linux"
 protobuf>=6.31.1,<7
 redis
 safetensors
