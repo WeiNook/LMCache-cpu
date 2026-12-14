@@ -56,7 +56,9 @@ SKIP_EXACT = {
 
 # Anything CUDA-shaped is refused by name, so a transitive requirement cannot
 # quietly bring the toolkit back into an image that is supposed to be CPU-only.
-SKIP_PREFIXES = ("torch", "nvidia-", "nvidia_", "triton", "cupy", "cuda-", "cuda_")
+# Names are canonicalised first, so one spelling covers nvidia-cublas and
+# nvidia_cublas alike; the underscore variants would be dead entries.
+SKIP_PREFIXES = ("torch", "nvidia-", "triton", "cupy", "cuda-")
 
 # Keeping the L2 SDKs makes the image ~55 MB larger and is only useful when the
 # server is configured with an object-store or Redis tier.
@@ -78,8 +80,15 @@ L2_PACKAGES = {
 
 
 def requirement_name(requirement: str) -> str:
-    """Return the bare package name of a ``Requires-Dist`` value."""
-    return re.split(r"[<>=!~;\[ ]", requirement, maxsplit=1)[0].strip().lower()
+    """Return the canonical package name of a ``Requires-Dist`` value.
+
+    PEP 503 treats ``-``, ``_`` and ``.`` as equivalent, and metadata uses
+    whichever the project prefers: lmcache declares ``huggingface_hub`` while
+    the skip list spells it ``huggingface-hub``. Comparing the raw strings kept
+    that package (and its binary ``hf-xet``) in an image that meant to drop it.
+    """
+    bare = re.split(r"[<>=!~;\[ ]", requirement, maxsplit=1)[0].strip().lower()
+    return re.sub(r"[-_.]+", "-", bare)
 
 
 def read_requirements(wheel_path: str) -> list[str]:
