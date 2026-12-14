@@ -202,9 +202,12 @@ jobs:
           set -euo pipefail
           IMAGE="${{ fromJSON(steps.meta.outputs.json).tags[0] }}"
           docker rm -f lmc-smoke >/dev/null 2>&1 || true
+          # --eviction-policy is not optional: the legacy L1 path refuses to
+          # start without it, and the image's own CMD happens to carry it.
           docker run -d --name lmc-smoke --entrypoint lmcache "$IMAGE" server \
-            --l1-size-gb 1 --transport grpc --port 5599 --http-port 8099 \
-            --supported-transfer-mode auto
+            --l1-size-gb 1 --eviction-policy LRU --transport grpc \
+            --port 5599 --http-port 8099 --supported-transfer-mode auto \
+            --shm-name ""
           ok=""
           for _ in $(seq 1 30); do
             if docker exec lmc-smoke python -c \
