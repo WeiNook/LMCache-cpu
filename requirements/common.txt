@@ -15,10 +15,10 @@ numpy<=2.2.6; python_version < "3.14"
 numpy; python_version >= "3.14"
 numba
 nvtx
-opentelemetry-api >= 1.20.0
+opentelemetry-api >= 1.20.0, <= 1.40.0
 opentelemetry-sdk >= 1.20.0
 opentelemetry-exporter-otlp >= 1.20.0
-opentelemetry-exporter-prometheus >= 0.50b0
+opentelemetry-exporter-prometheus >= 0.50b0, <= 0.61b0
 prometheus_client >= 0.18.0, <= 0.24.1
 psutil
 py-cpuinfo
@@ -27,8 +27,11 @@ py-cpuinfo
 pytest
 pyyaml
 pyzmq >= 25.0.0
-grpcio>=1.78.0
-grpcio-observability>=1.78.0; platform_system == "Linux"
+# Exact, not a floor: grpcio-observability ships a compiled extension that
+# links against this specific grpcio; a mismatched pair segfaults at the
+# first register (measured: grpcio 1.86 + observability 1.78 -> SIGSEGV).
+grpcio==1.86.0
+grpcio-observability==1.86.0; platform_system == "Linux"
 protobuf>=6.31.1,<7
 redis
 safetensors
